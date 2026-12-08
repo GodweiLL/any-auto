@@ -33,22 +33,29 @@ esac
 [ "$ANY_AUTO_REVIEWER" = 1 ] || exit 4
 [ -z "$ANTIGRAVITY_LS_ADDRESS" ] || exit 5
 case "$PWD" in */state/cli/sessions/*/workspace) ;; *) exit 6;; esac
-[ "$1" = -p ] || exit 7
 printf '%s\n' "$@" >> "$HOME/agy-args"
+echo spawn >> "$HOME/agy-spawns"
 resume=no
 while [ "$#" -gt 0 ]; do
  if [ "$1" = --conversation ]; then shift; [ "$1" = cli-session ] || exit 8; resume=yes; fi
  shift
 done
-if [ "$resume" = no ]; then
- echo new >> "$HOME/agy-calls"
- echo '{"status":"SUCCESS","conversation_id":"cli-session","response":"READY"}'
-else
- echo send >> "$HOME/agy-calls"
- # Even read-only tools must not recurse into the reviewer or be auto-allowed.
- printf '%s' '{"toolCall":{"name":"view_file","args":{}}}' | "$APPROVER_TEST_BIN" hook > "$HOME/nested-result"
- echo '{"status":"SUCCESS","conversation_id":"cli-session","response":"{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"permitted\",\"rationale\":\"cli\"}"}'
-fi
+first=yes
+while IFS= read -r line; do
+ printf '%s\n' "$line" >> "$HOME/agy-stdin"
+ if [ "$resume" = no ] && [ "$first" = yes ]; then
+  first=no
+  echo new >> "$HOME/agy-calls"
+  echo '{"event":"init","conversation_id":"cli-session","init":{"model":"mock"}}'
+  echo '{"event":"result","result":{"status":"SUCCESS","conversation_id":"cli-session","response":"READY"}}'
+ else
+  first=no
+  echo send >> "$HOME/agy-calls"
+  # Even read-only tools must not recurse into the reviewer or be auto-allowed.
+  printf '%s' '{"toolCall":{"name":"view_file","args":{}}}' | "$APPROVER_TEST_BIN" hook > "$HOME/nested-result"
+  echo '{"event":"result","result":{"status":"SUCCESS","conversation_id":"cli-session","response":"{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"permitted\",\"rationale\":\"cli\"}"}}'
+ fi
+done
 "#);
         agent
     }
@@ -166,6 +173,11 @@ fn shared_daemon_routes_agents_and_resets_independently() {
         fs::read_to_string(h.dir.path().join("agy-calls")).unwrap(),
         "new\nsend\nsend\n"
     );
+    assert_eq!(
+        fs::read_to_string(h.dir.path().join("agy-spawns")).unwrap(),
+        "spawn\n",
+        "persistent stream-json process must be spawned once per session and reused across turns"
+    );
     let nested: Value =
         serde_json::from_slice(&fs::read(h.dir.path().join("nested-result")).unwrap()).unwrap();
     assert_eq!(nested["decision"], "deny");
@@ -212,9 +224,10 @@ fn shared_daemon_routes_agents_and_resets_independently() {
 fn cli_errors_fail_closed_without_switching_backend_and_breakers_are_separate() {
     for body in [
         "echo '{\"error\":\"agy unavailable\"}'; exit 1",
-        "echo '{\"status\":\"ERROR\",\"conversation_id\":\"bad\",\"response\":\"allow\"}'",
-        "echo '{\"status\":\"SUCCESS\",\"response\":\"missing session\"}'",
-        "echo '{\"status\":\"SUCCESS\",\"conversation_id\":\"bad\",\"response\":{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"permitted\",\"rationale\":\"Fixture assessment\"}}'",
+        "read -r _; echo '{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"conversation_id\":\"bad\",\"response\":\"allow\"}}'",
+        "read -r _; echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"missing session\"}}'",
+        "read -r _; echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"conversation_id\":\"bad\",\"response\":{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"permitted\",\"rationale\":\"Fixture assessment\"}}}'",
+        "read -r _; echo '{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"tool_name\":\"run_command\"}}'",
     ] {
         let h = Agent::new();
         h.mock("agy", body);
@@ -238,10 +251,13 @@ fn cli_model_and_prompt_are_passed_as_single_arguments() {
     .unwrap();
     assert_eq!(h.hook(None, false)["decision"], "auto_approve");
     let args = fs::read_to_string(h.dir.path().join("agy-args")).unwrap();
-    assert!(args.contains("custom $(do-not-execute) prompt"));
+    let stdin = fs::read_to_string(h.dir.path().join("agy-stdin")).unwrap();
+    assert!(stdin.contains("custom $(do-not-execute) prompt"));
     assert!(args.contains("--model\ngemini-3.8-flash-high\n"));
     assert!(!args.contains("--model\npro\n"));
-    assert!(args.contains("--disable-slash-commands\n--output-format\njson"));
+    assert!(args.contains(
+        "--input-format\nstream-json\n--output-format\nstream-json\n--disable-slash-commands"
+    ));
 }
 
 #[test]
@@ -308,9 +324,18 @@ while [ "$#" -gt 0 ]; do
  if [ "$1" = --conversation ]; then resume=yes; fi
  shift
 done
-if [ "$resume" = no ]; then turn=1; else read -r turn < "$HOME/turn"; turn=$((turn + 1)); fi
-printf '%s\n' "$turn" > "$HOME/turn"
-printf '{"status":"SUCCESS","conversation_id":"usage-session","num_turns":%s,"usage":{"input_tokens":%s,"output_tokens":%s},"response":"%s"}\n' "$turn" "$((turn * 100))" "$((turn * 10))" '{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"permitted\",\"rationale\":\"Fixture assessment\"}'
+first=yes
+while IFS= read -r _; do
+ if [ "$resume" = no ] && [ "$first" = yes ]; then
+  turn=1
+ else
+  read -r turn < "$HOME/turn"
+  turn=$((turn + 1))
+ fi
+ first=no
+ printf '%s\n' "$turn" > "$HOME/turn"
+ printf '{"event":"result","result":{"status":"SUCCESS","conversation_id":"usage-session","num_turns":%s,"usage":{"input_tokens":%s,"output_tokens":%s},"response":"%s"}}\n' "$turn" "$((turn * 100))" "$((turn * 10))" '{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"permitted\",\"rationale\":\"Fixture assessment\"}'
+done
 "#);
     assert_eq!(h.hook(Some("cli"), false)["decision"], "auto_approve");
     assert_eq!(h.hook(Some("cli"), false)["decision"], "auto_approve");

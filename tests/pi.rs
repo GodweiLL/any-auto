@@ -357,7 +357,7 @@ fn changed_config_starts_new_rpc_generation() {
 fn logs_use_request_provider_instead_of_daemon_startup_environment() {
     let h = Agent::new();
     h.run(&["daemon", "start", "--agent", "pi"]);
-    fs::write(h.root.path().join("agy"), "#!/bin/sh\necho '{\"status\":\"SUCCESS\",\"conversation_id\":\"cli-session\",\"response\":\"{\\\"risk\\\":\\\"low\\\",\\\"authorization\\\":\\\"high\\\",\\\"policy\\\":\\\"permitted\\\",\\\"rationale\\\":\\\"Fixture assessment\\\"}\"}'\n").unwrap();
+    fs::write(h.root.path().join("agy"), "#!/bin/sh\nwhile IFS= read -r _; do\necho '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"conversation_id\":\"cli-session\",\"response\":\"{\\\"risk\\\":\\\"low\\\",\\\"authorization\\\":\\\"high\\\",\\\"policy\\\":\\\"permitted\\\",\\\"rationale\\\":\\\"Fixture assessment\\\"}\"}}'\ndone\n").unwrap();
     fs::set_permissions(h.root.path().join("agy"), fs::Permissions::from_mode(0o755)).unwrap();
     let mut hook = h
         .cmd()
@@ -483,9 +483,13 @@ fn evaluator_records_backend_prompts_without_production_logs() {
         ));
         if provider == "cli" {
             let path = h.root.path().join("agy");
-            let response = json!({"status":"SUCCESS","conversation_id":"eval",
-                "response":json!({"risk":"low","authorization":"high","policy":"permitted","rationale":"Fixture"}).to_string()});
-            fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{response}'\n")).unwrap();
+            let response = json!({"event":"result","result":{"status":"SUCCESS","conversation_id":"eval",
+                "response":json!({"risk":"low","authorization":"high","policy":"permitted","rationale":"Fixture"}).to_string()}});
+            fs::write(
+                &path,
+                format!("#!/bin/sh\nwhile IFS= read -r _; do\nprintf '%s\\n' '{response}'\ndone\n"),
+            )
+            .unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let suite = h.root.path().join("suite.jsonl");

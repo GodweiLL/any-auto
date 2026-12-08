@@ -34,6 +34,7 @@ Antigravity 2.0 发起工具调用
    - 正确读取 `write_file`/`edit_file` 的 `Path` 参数、补全 `mcp(server/tool)` 与 `read_file/write_file` 权限覆写格式、并自动读取顶层 `cwd`。
 5. **修复 macOS 桌面端 GUI 环境下找不到 `agy` CLI**：自动回退搜索 `~/.local/bin`、`~/.gemini/antigravity-cli/bin`、`/opt/homebrew/bin`、`/usr/local/bin`。
 6. **支持灰区优雅降级弹窗（`uncertain_decision = "force_ask"`）**：明确危险仍硬拦 `deny`，拿不准的高危操作弹窗由人拍板，不把正常开发任务直接卡死。
+7. **常驻 `agy` `stream-json` 管道（审批提速 6 倍、消除冷启动超时）**：上游每次审批都会重新启动一个 `agy -p` 进程（内嵌语言服务器冷启动 ~10s，导致首审两轮 ~27s 必超 24s 阈值、后续每轮 ~15s）。本版本改用 `agy --input-format stream-json --output-format stream-json` 常驻会话，首审仅需一次启动（~11-12s），后续每次热审批仅 **~2-3 秒**，同时实时监听 `step_update` 禁止审批模型越权调用工具，并在 daemon 退出时自动清理子进程。
 
 ---
 
@@ -47,10 +48,16 @@ Antigravity 2.0 发起工具调用
 curl -fsSL https://raw.githubusercontent.com/GodweiLL/any-auto/main/scripts/install-antigravity.sh | bash
 ```
 
+> 如果你的网络访问 `raw.githubusercontent.com` 偶发重置，直接用 `git clone` 方式（同样会优先下载预编译二进制，无需安装 Rust）：
+>
+> ```bash
+> git clone --depth 1 https://github.com/GodweiLL/any-auto.git /tmp/any-auto && bash /tmp/any-auto/scripts/install-antigravity.sh && rm -rf /tmp/any-auto
+> ```
+
 > 脚本会自动完成：
 > 1. 下载对应平台（macOS ARM64/Intel、Linux）的预编译 `any-auto` 到 `~/.local/bin/any-auto`（若尚未发版则自动调用 `cargo` 本地编译）；
 > 2. 检查并按需安装官方 `agy` CLI（用于复用你的 Antigravity 账号做审批，**不需要第三方 API Key**）；
-> 3. 生成推荐配置 `~/.config/any-auto/config.toml`（已有配置不会被覆盖）；
+> 3. 自动探测当前账号可用的高速模型（如 `gemini-4-hydrogen-low`）并生成推荐配置 `~/.config/any-auto/config.toml`（已有配置不会被覆盖）；
 > 4. 注册 Antigravity 桌面端 Hook 与 Sidecar，并执行 `any-auto doctor` 自检。
 
 如果你本地已 clone 仓库、想从源码构建：
@@ -61,20 +68,17 @@ cd any-auto
 ./scripts/install-antigravity.sh --from-source
 ```
 
-### 第 2 步：首次登录 `agy` CLI（只需做一次）
+### 第 2 步：确认 `agy` CLI 登录状态（桌面端通常已自动复用）
 
-如果是刚装的 `agy` CLI，在终端执行一次：
+在 macOS 上，`agy` CLI 通常会自动复用 Antigravity 桌面端的 Google 登录态。先运行以下命令验证：
 
 ```bash
-agy
+agy models
 ```
 
-按提示在浏览器完成 Google 登录（登录你正在用的 Antigravity 账号即可），登录成功后按两次 `Ctrl+D` 退出。
+如果能正常列出模型，说明已经就绪，无需额外登录！如果提示需要认证，运行一次 `agy` 在浏览器完成 Google 登录，登录成功后按两次 `Ctrl+D` 退出即可。
 
-> 验证 `agy` 是否就绪：
-> ```bash
-> agy -p "reply ok" --output-format json --mode plan
-> ```
+> **提速小贴士**：`any-auto config --edit` 中将 `model` 设为轻量高速模型（例如 `gemini-4-hydrogen-low`，可从 `agy models` 输出中查看）配合常驻 `stream-json` 会话，热审批仅需约 2~3 秒。
 
 ### 第 3 步：完全重启 Antigravity 桌面端
 

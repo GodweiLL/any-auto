@@ -23,9 +23,10 @@
 # uncertain_decision = "force_ask" # "deny" (strict fail-closed / Turbo) | "ask" | "force_ask" (prompt user on ambiguous/high-risk calls).
 
 # Recommended Antigravity 2.0 Desktop setup (reuses your existing agy CLI login, zero extra API key):
+# Run `agy models` to pick a fast model available on your account (e.g. "gemini-4-hydrogen-low").
 # [agents.agy-desktop.approver]
 # provider = "cli"
-# effort = "low"
+# model = "gemini-4-hydrogen-low"
 # agy_allow_decision = "auto_approve"
 # uncertain_decision = "force_ask"
 

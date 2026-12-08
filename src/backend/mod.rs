@@ -70,4 +70,5 @@ fn conversation_id(v: &Value) -> Result<String> {
 
 pub async fn reap_children() {
     pi::reap_children().await;
+    agy::reap_children().await;
 }

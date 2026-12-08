@@ -18,29 +18,14 @@ impl Agent {
         let agent = Self {
             root: tempfile::tempdir_in("/tmp").unwrap(),
         };
-        for backend in ["agentapi", "agy"] {
-            let script = format!(
-                "#!/bin/sh\nbackend={backend}\n{}",
-                r#"
+        let agentapi_script = r#"#!/bin/sh
 cid=
-if [ "$backend" = agentapi ]; then
- if [ "$1" = send-message ]; then cid=$2; payload=$3; fi
-else
- payload=$2
- while [ "$#" -gt 0 ]; do
-  if [ "$1" = --conversation ]; then shift; cid=$1; fi
-  shift
- done
-fi
+if [ "$1" = send-message ]; then cid=$2; payload=$3; fi
 if [ -z "$cid" ]; then
- cid="$backend-$$"
+ cid="agentapi-$$"
  printf 'new %s %s\n' "$cid" "$PWD" >> "$HOME/events"
  if [ -f "$HOME/block-new" ]; then read -r release < "$HOME/gate-new"; fi
- if [ "$backend" = agentapi ]; then
-  printf '{"conversationId":"%s"}\n' "$cid"
- else
-  printf '{"conversation_id":"%s","status":"SUCCESS","response":"READY"}\n' "$cid"
- fi
+ printf '{"conversationId":"%s"}\n' "$cid"
  exit 0
 fi
 case "$payload" in
@@ -57,8 +42,39 @@ policy=permitted
 [ "$tag" = DENY ] && policy=prohibited
 response='"{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"'"$policy"'\",\"rationale\":\"'"$cid"'\"}"'
 printf '{"conversation_id":"%s","status":"SUCCESS","response":%s}\n' "$cid" "$response"
-"#
-            );
+"#;
+        let agy_script = r#"#!/bin/sh
+cid=
+while [ "$#" -gt 0 ]; do
+ if [ "$1" = --conversation ]; then shift; cid=$1; fi
+ shift
+done
+while IFS= read -r payload; do
+ if [ -z "$cid" ]; then
+  cid="agy-$$"
+  printf 'new %s %s\n' "$cid" "$PWD" >> "$HOME/events"
+  if [ -f "$HOME/block-new" ]; then read -r release < "$HOME/gate-new"; fi
+  printf '{"event":"init","conversation_id":"%s","init":{"model":"mock"}}\n' "$cid"
+  printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"READY"}}\n' "$cid"
+  continue
+ fi
+ case "$payload" in
+  *'CommandLine\"'*'\"A1\"'*) tag=A1;;
+  *'CommandLine\"'*'\"A2\"'*) tag=A2;;
+  *'CommandLine\"'*'\"B1\"'*) tag=B1;;
+  *'CommandLine\"'*'\"DENY\"'*) tag=DENY;;
+  *) tag=other;;
+ esac
+ printf 'send %s %s\n' "$cid" "$tag" >> "$HOME/events"
+ if [ -f "$HOME/fail-$cid" ]; then printf '{"event":"result","result":{"conversation_id":"%s","status":"ERROR","error":"expired"}}\n' "$cid"; exit 1; fi
+ if [ "$tag" = A1 ] && [ -f "$HOME/block-A1" ]; then read -r release < "$HOME/gate-A1"; fi
+ policy=permitted
+ [ "$tag" = DENY ] && policy=prohibited
+ response='"{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"'"$policy"'\",\"rationale\":\"'"$cid"'\"}"'
+ printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":%s}}\n' "$cid" "$response"
+done
+"#;
+        for (backend, script) in [("agentapi", agentapi_script), ("agy", agy_script)] {
             let path = agent.root.path().join(backend);
             fs::write(&path, script).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
