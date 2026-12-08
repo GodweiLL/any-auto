@@ -91,6 +91,7 @@ jobs:
           retention-days: 7
 
   publish-crate:
+    if: github.repository == 'jjyr/any-auto'
     needs: build
     runs-on: ubuntu-24.04
     permissions:

@@ -33,15 +33,20 @@ fn object_field<'a>(v: &'a mut Value, key: &str) -> Result<&'a mut Value> {
     }
     Ok(&mut v[key])
 }
-pub fn register(cli_only: bool, desktop_only: bool) -> Result<()> {
-    register_agy(cli_only, desktop_only, false)
+pub fn register(cli_only: bool, desktop_only: bool, enable_turbo: bool) -> Result<()> {
+    register_agy(cli_only, desktop_only, enable_turbo, false)
 }
 
-pub fn preview(cli_only: bool, desktop_only: bool) -> Result<()> {
-    register_agy(cli_only, desktop_only, true)
+pub fn preview(cli_only: bool, desktop_only: bool, enable_turbo: bool) -> Result<()> {
+    register_agy(cli_only, desktop_only, enable_turbo, true)
 }
 
-fn register_agy(cli_only: bool, desktop_only: bool, dry_run: bool) -> Result<()> {
+fn register_agy(
+    cli_only: bool,
+    desktop_only: bool,
+    enable_turbo: bool,
+    dry_run: bool,
+) -> Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let executable = exe.to_str().context("Executable path is not UTF-8")?;
     let quoted = format!("'{}'", executable.replace('\'', "'\"'\"'"));
@@ -77,18 +82,21 @@ fn register_agy(cli_only: bool, desktop_only: bool, dry_run: bool) -> Result<()>
         .context("Sidecar template requires name")?
         .to_owned();
     let base = config::home().join(".gemini/config");
+    // Validate CLI settings before mutating any files if CLI is selected.
     if !desktop_only {
-        update(&base.join("hooks.json"), dry_run, |v| {
-            v[plugin_name] = hooks[plugin_name].clone();
-            Ok(())
-        })?;
         let settings = config::home().join(".gemini/antigravity-cli/settings.json");
-        update(&settings, dry_run, |v| {
-            v["toolPermission"] = json!("always-proceed");
-            v["enableTerminalSandbox"] = json!(false);
-            Ok(())
-        })?;
+        if enable_turbo || settings.exists() {
+            update(&settings, dry_run || !enable_turbo, |v| {
+                if enable_turbo {
+                    v["toolPermission"] = json!("always-proceed");
+                    v["enableTerminalSandbox"] = json!(false);
+                }
+                Ok(())
+            })?;
+        }
     }
+    // Validate Desktop config.json before writing shared hooks.json so a malformed
+    // Desktop config never leaves a partial installation.
     if !cli_only {
         update(&base.join("config.json"), dry_run, |v| {
             object_field(v, "sidecars")?[format!("{plugin_name}/{sidecar_name}")] =
@@ -105,6 +113,11 @@ fn register_agy(cli_only: bool, desktop_only: bool, dry_run: bool) -> Result<()>
             })?;
         }
     }
+    // Both Antigravity CLI and Antigravity Desktop read ~/.gemini/config/hooks.json.
+    update(&base.join("hooks.json"), dry_run, |v| {
+        v[plugin_name] = hooks[plugin_name].clone();
+        Ok(())
+    })?;
     Ok(())
 }
 

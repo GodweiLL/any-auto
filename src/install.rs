@@ -68,7 +68,7 @@ pub(crate) fn executable(name: &str) -> bool {
     })
 }
 
-fn installation_summary(agents: &[Agent]) -> Result<()> {
+fn installation_summary(agents: &[Agent], enable_turbo: bool) -> Result<()> {
     println!("\nInstallation summary");
     for agent in agents {
         println!(
@@ -90,17 +90,19 @@ fn installation_summary(agents: &[Agent]) -> Result<()> {
         println!(
             "  ✓ action: {}",
             match agent {
-                Agent::AgyCli => "install/update the approval hook",
-                Agent::AgyDesktop => "enable/update the approval sidecar",
+                Agent::AgyCli => "install/update the approval hook (~/.gemini/config/hooks.json)",
+                Agent::AgyDesktop =>
+                    "install/update the approval hook (~/.gemini/config/hooks.json) and Desktop sidecar",
                 Agent::Pi => "install/update the approval extension",
             }
         );
-        if *agent == Agent::AgyCli {
+        if *agent == Agent::AgyCli && enable_turbo {
             println!(
-                "  ! Enable Turbo mode: always-proceed, terminal sandbox off; any-auto will approve or deny tool calls."
+                "  ! Enable legacy CLI Turbo mode: always-proceed, terminal sandbox off (--enable-turbo)."
             );
+        } else if matches!(agent, Agent::AgyCli | Agent::AgyDesktop) {
             println!(
-                "    Explicit permission rules are preserved. Turbo auto-approves ask/force_ask; any-auto blocks failures and circuit-breaker retries with deny."
+                "  ✓ Auto-approve mode: keeps your Auto/Request-Review preset and Terminal Sandbox intact (emits decision=auto_approve)."
             );
         }
         let settings = config::reviewer_config_for(agent.mode())?;
@@ -159,6 +161,9 @@ pub struct Options {
     desktop_only: bool,
     #[arg(long)]
     pi: bool,
+    /// Legacy option: switch agy-cli settings.json to Turbo (always-proceed, sandbox off).
+    #[arg(long)]
+    enable_turbo: bool,
     /// Print selected integrations without writing files (auto-detect by default).
     #[arg(long)]
     dry_run: bool,
@@ -239,11 +244,11 @@ fn run_with_interaction(options: Options, interactive: bool) -> Result<()> {
         .into_iter()
         .filter(|agent| agents.contains(agent))
         .collect();
-    installation_summary(&agents)?;
+    installation_summary(&agents, options.enable_turbo)?;
     let cli = agents.contains(&Agent::AgyCli);
     let desktop = agents.contains(&Agent::AgyDesktop);
     if cli || desktop {
-        register::preview(!desktop, !cli)?;
+        register::preview(!desktop, !cli, options.enable_turbo)?;
     }
     if agents.contains(&Agent::Pi) {
         println!("Would install {}", pi_extension().display());
@@ -261,7 +266,7 @@ fn run_with_interaction(options: Options, interactive: bool) -> Result<()> {
         return Ok(());
     }
     if cli || desktop {
-        register::register(!desktop, !cli)?;
+        register::register(!desktop, !cli, options.enable_turbo)?;
     }
     if agents.contains(&Agent::Pi) {
         register::register_pi()?;
@@ -340,7 +345,10 @@ pub fn doctor() -> Result<()> {
         }
 
         if agent == Agent::AgyCli {
-            agy::print_cli_turbo_check();
+            agy::print_cli_mode_check();
+        }
+        if agent == Agent::AgyDesktop {
+            agy::print_desktop_check();
         }
     }
     Ok(())

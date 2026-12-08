@@ -97,6 +97,12 @@ pub fn commands(src: &str) -> Vec<String> {
     }
     out
 }
+fn file_path_arg(args: &Value) -> Option<&str> {
+    ["Path", "TargetFile", "AbsolutePath", "target_file", "path"]
+        .into_iter()
+        .find_map(|key| args[key].as_str().filter(|s| !s.trim().is_empty()))
+}
+
 pub fn overrides(tool: &str, args: &Value) -> Vec<String> {
     if tool == "run_command" {
         let raw = args["CommandLine"].as_str().unwrap_or("").trim();
@@ -122,14 +128,25 @@ pub fn overrides(tool: &str, args: &Value) -> Vec<String> {
                 format!("command({text})")
             })
             .collect()
-    } else if matches!(tool, "write_to_file" | "replace_file_content" | "edit_file") {
-        args["TargetFile"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or(args["target_file"].as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| vec![format!("file({s})")])
+    } else if matches!(tool, "read_file" | "view_file") {
+        file_path_arg(args)
+            .map(|s| vec![format!("read_file({s})")])
             .unwrap_or_default()
+    } else if matches!(
+        tool,
+        "write_file" | "write_to_file" | "replace_file_content" | "edit_file"
+    ) {
+        file_path_arg(args)
+            .map(|s| vec![format!("write_file({s})")])
+            .unwrap_or_default()
+    } else if tool == "call_mcp_tool" {
+        match (
+            args["ServerName"].as_str().filter(|s| !s.is_empty()),
+            args["ToolName"].as_str().filter(|s| !s.is_empty()),
+        ) {
+            (Some(server), Some(name)) => vec![format!("mcp({server}/{name})")],
+            _ => vec![],
+        }
     } else {
         vec![]
     }

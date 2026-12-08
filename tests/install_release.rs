@@ -79,9 +79,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 case "$url" in
-  https://github.com/jjyr/any-auto/releases/latest)
-    printf 'https://github.com/jjyr/any-auto/releases/tag/%s' "${LATEST_TAG:-v0.3.0}";;
-  https://github.com/jjyr/any-auto/releases/download/*)
+  https://github.com/GodweiLL/any-auto/releases/latest)
+    printf 'https://github.com/GodweiLL/any-auto/releases/tag/%s' "${LATEST_TAG:-v0.3.0}";;
+  https://github.com/GodweiLL/any-auto/releases/download/*)
     [ "${FAIL_DOWNLOAD:-0}" != 1 ] || exit 22
     cp "$ASSET_DIR/${url##*/}" "$output";;
   *) exit 22;;

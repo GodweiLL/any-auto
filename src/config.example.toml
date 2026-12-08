@@ -14,12 +14,20 @@
 # Defaults: pi for the Pi agent; cli for agy-cli and agy-desktop.
 # agentapi requires a Desktop connection and does not support effort.
 # [approver]
-# provider = "pi"
-# model = "anthropic/claude-sonnet-4-5"
+# provider = "cli"
 # effort = "low"
 # request_timeout = 20 # Seconds; must be positive. The hook deadline still applies.
 # context_budget_bytes = 24576 # Positive byte budget for review context.
 # probability_threshold = 0.9 # 0 to 1; used when probability distributions exist.
+# agy_allow_decision = "auto_approve" # "auto_approve" (Antigravity 2.0+) or "allow" (legacy).
+# uncertain_decision = "force_ask" # "deny" (strict fail-closed / Turbo) | "ask" | "force_ask" (prompt user on ambiguous/high-risk calls).
+
+# Recommended Antigravity 2.0 Desktop setup (reuses your existing agy CLI login, zero extra API key):
+# [agents.agy-desktop.approver]
+# provider = "cli"
+# effort = "low"
+# agy_allow_decision = "auto_approve"
+# uncertain_decision = "force_ask"
 
 # OpenAI Responses API example, overriding the Pi agent's backend.
 # For global defaults, replace agents.pi.approver with approver in EVERY header.

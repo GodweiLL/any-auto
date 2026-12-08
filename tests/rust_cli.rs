@@ -106,7 +106,11 @@ esac
         let output = s.hook(&input.to_string());
         assert_eq!(
             output["decision"],
-            if agent_available { "deny" } else { "allow" }
+            if agent_available {
+                "deny"
+            } else {
+                "auto_approve"
+            }
         );
         assert!(
             output["reason"]
@@ -138,10 +142,9 @@ esac
             .iter()
             .find(|e| e["event"] == "backend_request")
             .unwrap();
-        assert_eq!(
-            request["data"]["search_path"],
-            json!([s.dir.path(), fallback])
-        );
+        let search_path = request["data"]["search_path"].as_array().unwrap();
+        assert_eq!(search_path[0], json!(s.dir.path()));
+        assert_eq!(search_path[1], json!(fallback));
     }
 }
 
@@ -196,7 +199,7 @@ fn lifecycle_auto_spawn_fail_closed_and_breaker() {
     let s = Sandbox::new();
     assert!(!s.run(&["daemon", "status"]).status.success());
     let out = s.hook(&json!({"authorization":support::authorization(),"toolCall":{"name":"view_file","args":{}}}).to_string());
-    assert_eq!(out["decision"], "allow");
+    assert_eq!(out["decision"], "auto_approve");
     assert!(!s.socket.exists());
     assert_eq!(s.hook(&payload("echo $(rm -rf /)"))["decision"], "deny");
     assert!(!s.socket.exists());
@@ -223,7 +226,7 @@ case "$1" in
   send-message) echo send >> "$HOME/calls"; if [ "$2" = expired ]; then exit 1; fi; printf '%s\n' '{"response":"```json\n{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"permitted\",\"rationale\":\"Fixture assessment\"}\n```"}';;
 esac
 "#);
-    assert_eq!(s.hook(&payload("git status"))["decision"], "allow");
+    assert_eq!(s.hook(&payload("git status"))["decision"], "auto_approve");
     assert!(s.run(&["daemon", "stop"]).status.success());
     let path = any_auto::sessions::directory(&s.dir.path().join("state/sidecar"), "test")
         .join("reviewer_session.json");
@@ -233,7 +236,7 @@ esac
     fs::write(s.dir.path().join("calls"), "").unwrap();
     for _ in 0..2 {
         let out = s.hook(&payload("git status && gh pr list"));
-        assert_eq!(out["decision"], "allow", "{out}");
+        assert_eq!(out["decision"], "auto_approve", "{out}");
         assert_eq!(
             out["permissionOverrides"],
             json!(["command(git status)", "command(gh pr list)"])
@@ -360,7 +363,7 @@ esac
     assert!(observed, "status must remain responsive during model call");
     let out = hook.wait_with_output().unwrap();
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(result["decision"], "allow");
+    assert_eq!(result["decision"], "auto_approve");
 }
 
 #[test]
@@ -418,7 +421,7 @@ esac
         let out = child.wait_with_output().unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&out.stdout).unwrap()["decision"],
-            "allow"
+            "auto_approve"
         );
         assert_eq!(
             fs::read_to_string(s.dir.path().join("prompt")).unwrap(),
@@ -485,7 +488,7 @@ esac
 "#);
     let input = payload("cargo test --locked");
     let output = s.hook(&input);
-    assert_eq!(output["decision"], "allow");
+    assert_eq!(output["decision"], "auto_approve");
     let readonly = json!({"conversationId":"readonly", "authorization":support::authorization(),"toolCall":{"name":"view_file","args":{"AbsolutePath":"/tmp/example"}}});
     s.hook(&readonly.to_string());
     assert!(s.run(&["daemon", "stop"]).status.success());
@@ -657,7 +660,7 @@ fn installer_handles_prebuilt_binary_and_paths_with_spaces() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["decision"],
-        "allow"
+        "auto_approve"
     );
     assert!(!install(&["--cli-only", "--desktop-only"]).status.success());
 }
@@ -808,10 +811,10 @@ esac
     for child in children {
         let out = child.wait_with_output().unwrap();
         let result: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(result["decision"], "allow", "{result}");
+        assert_eq!(result["decision"], "auto_approve", "{result}");
     }
     assert!(s.run(&["daemon", "stop"]).status.success());
-    assert_eq!(s.hook(&payload("git status"))["decision"], "allow");
+    assert_eq!(s.hook(&payload("git status"))["decision"], "auto_approve");
     let calls = fs::read_to_string(s.dir.path().join("calls")).unwrap();
     assert_eq!(calls.lines().filter(|line| *line == "new").count(), 1);
     assert_eq!(calls.lines().filter(|line| *line == "send").count(), 11);
@@ -831,7 +834,7 @@ fn registration_modes_preserve_existing_permissions() {
             serde_json::from_slice(&fs::read(cli.join("settings.json")).unwrap()).unwrap();
         if mode == "--desktop-only" {
             assert_eq!(actual, settings);
-            assert!(!s.dir.path().join(".gemini/config/hooks.json").exists());
+            assert!(s.dir.path().join(".gemini/config/hooks.json").exists());
             let manifest: Value = serde_json::from_slice(
                 &fs::read(
                     s.dir
@@ -944,7 +947,7 @@ esac
             .join("reviewer_session.json")
             .exists()
     );
-    assert_eq!(s.hook(&payload("cargo test"))["decision"], "allow");
+    assert_eq!(s.hook(&payload("cargo test"))["decision"], "auto_approve");
     let before = fs::read_to_string(s.dir.path().join("created")).unwrap();
     assert!(!before.contains("--model="));
     fs::create_dir_all(s.dir.path().join(".config/any-auto")).unwrap();
@@ -953,7 +956,7 @@ esac
         "prompt = 'new prompt'\n[approver]\nprovider = 'agentapi'\nmodel = 'pro'\n",
     )
     .unwrap();
-    assert_eq!(s.hook(&payload("cargo test"))["decision"], "allow");
+    assert_eq!(s.hook(&payload("cargo test"))["decision"], "auto_approve");
     let changed = fs::read_to_string(s.dir.path().join("created")).unwrap();
     assert_eq!(
         &changed[before.len()..],
@@ -963,13 +966,13 @@ esac
         )
     );
     assert!(s.run(&["daemon", "stop"]).status.success());
-    assert_eq!(s.hook(&payload("cargo test"))["decision"], "allow");
+    assert_eq!(s.hook(&payload("cargo test"))["decision"], "auto_approve");
     assert_eq!(
         fs::read_to_string(s.dir.path().join("created")).unwrap(),
         changed
     );
     assert!(s.run(&["daemon", "reset"]).status.success());
-    assert_eq!(s.hook(&payload("cargo test"))["decision"], "allow");
+    assert_eq!(s.hook(&payload("cargo test"))["decision"], "auto_approve");
     let after = fs::read_to_string(s.dir.path().join("created")).unwrap();
     assert_eq!(
         &after[changed.len()..],

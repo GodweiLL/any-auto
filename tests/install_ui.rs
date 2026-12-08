@@ -116,42 +116,82 @@ fn invalid_reviewer_config_never_writes() {
 }
 
 #[test]
-fn cli_install_enables_turbo_preserving_rules_and_reports_it_before_apply() {
+fn cli_install_preserves_sandbox_by_default_and_supports_legacy_enable_turbo() {
     use serde_json::{Value, json};
     use std::fs;
-    for existing in [false, true] {
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join(".gemini/antigravity-cli/settings.json");
-        let original = json!({"toolPermission":"request-review", "enableTerminalSandbox":true,
-            "permissions":{"allow":["command(custom)"],"deny":["command(secret)"],"ask":["command(review)"]},"custom":42});
-        if existing {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, original.to_string()).unwrap();
-        }
-        let dry = isolated_install(
-            home.path(),
-            &["install", "--agents", "agy-cli", "--dry-run"],
-        );
-        assert!(dry.status.success(), "{dry:?}");
-        assert!(String::from_utf8_lossy(&dry.stdout).contains("Enable Turbo mode"));
-        assert_eq!(path.exists(), existing);
-        if existing {
-            assert_eq!(fs::read_to_string(&path).unwrap(), original.to_string());
-        }
-        for _ in 0..2 {
-            let output = isolated_install(home.path(), &["install", "--agents", "agy-cli"]);
-            assert!(output.status.success(), "{output:?}");
-            let actual: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            assert_eq!(actual["toolPermission"], "always-proceed");
-            assert_eq!(actual["enableTerminalSandbox"], false);
-            if existing {
-                assert_eq!(actual["permissions"], original["permissions"]);
-                assert_eq!(actual["custom"], 42);
-            } else {
-                assert!(actual.get("permissions").is_none());
-            }
-        }
-    }
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".gemini/antigravity-cli/settings.json");
+    let original = json!({"toolPermission":"request-review", "enableTerminalSandbox":true,
+        "permissions":{"allow":["command(custom)"],"deny":["command(secret)"],"ask":["command(review)"]},"custom":42});
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, original.to_string()).unwrap();
+
+    // Default install keeps user's request-review + sandbox settings untouched.
+    let output = isolated_install(home.path(), &["install", "--agents", "agy-cli"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(home.path().join(".gemini/config/hooks.json").exists());
+    let actual: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(actual, original);
+
+    // Explicit --enable-turbo still supports legacy Turbo mode.
+    let dry = isolated_install(
+        home.path(),
+        &[
+            "install",
+            "--agents",
+            "agy-cli",
+            "--enable-turbo",
+            "--dry-run",
+        ],
+    );
+    assert!(dry.status.success(), "{dry:?}");
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("Enable legacy CLI Turbo mode"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original.to_string());
+
+    let turbo = isolated_install(
+        home.path(),
+        &["install", "--agents", "agy-cli", "--enable-turbo"],
+    );
+    assert!(turbo.status.success(), "{turbo:?}");
+    let actual: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(actual["toolPermission"], "always-proceed");
+    assert_eq!(actual["enableTerminalSandbox"], false);
+    assert_eq!(actual["permissions"], original["permissions"]);
+    assert_eq!(actual["custom"], 42);
+}
+
+#[test]
+fn desktop_install_writes_both_sidecar_and_shared_hook() {
+    use serde_json::Value;
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let out = isolated_install(home.path(), &["install", "--agents", "agy-desktop"]);
+    assert!(out.status.success(), "{out:?}");
+    let hooks: Value =
+        serde_json::from_slice(&fs::read(home.path().join(".gemini/config/hooks.json")).unwrap())
+            .unwrap();
+    assert_eq!(hooks["any-auto"]["enabled"], true);
+    let config: Value =
+        serde_json::from_slice(&fs::read(home.path().join(".gemini/config/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["sidecars"]["any-auto/approver"]["enabled"], true);
+    assert!(
+        home.path()
+            .join(".gemini/config/sidecars/any-auto/approver/sidecar.json")
+            .exists()
+    );
+    assert!(
+        !home
+            .path()
+            .join(".gemini/antigravity-cli/settings.json")
+            .exists()
+    );
+
+    let doctor = isolated_install(home.path(), &["doctor"]);
+    assert!(doctor.status.success(), "{doctor:?}");
+    let stdout = String::from_utf8_lossy(&doctor.stdout);
+    assert!(stdout.contains("✓ Desktop sidecar: enabled"));
+    assert!(stdout.contains("✓ PreToolUse hook: enabled"));
 }
 
 #[test]
@@ -168,32 +208,27 @@ fn malformed_cli_settings_fail_before_installing_hook() {
 }
 
 #[test]
-fn doctor_checks_turbo_settings_without_modifying_them() {
+fn doctor_checks_cli_permission_mode_without_modifying_settings() {
     use std::fs;
     let cases = [
-        (None, false, "cannot read settings"),
+        (None, true, "default"),
         (Some("broken"), false, "cannot read settings"),
         (Some("[]"), false, "expected a JSON object"),
-        (Some("{}"), false, "request-review (default)"),
+        (Some("{}"), true, "auto/request-review (default)"),
         (
             Some(r#"{"toolPermission":"always-proceed","enableTerminalSandbox":false}"#),
             true,
             "enableTerminalSandbox=false",
         ),
         (
-            Some(r#"{"toolPermission":"always-proceed"}"#),
+            Some(r#"{"toolPermission":"request-review","enableTerminalSandbox":true}"#),
             true,
-            "false (default)",
-        ),
-        (
-            Some(r#"{"toolPermission":"always-proceed","enableTerminalSandbox":true}"#),
-            false,
-            "enableTerminalSandbox=true",
-        ),
-        (
-            Some(r#"{"toolPermission":"request-review","enableTerminalSandbox":false}"#),
-            false,
             "toolPermission=request-review",
+        ),
+        (
+            Some(r#"{"toolPermission":"strict","enableTerminalSandbox":true}"#),
+            false,
+            "toolPermission=strict",
         ),
         (
             Some(r#"{"toolPermission":"always-proceed","enableTerminalSandbox":"false"}"#),
@@ -213,13 +248,12 @@ fn doctor_checks_turbo_settings_without_modifying_them() {
         assert!(out.status.success(), "{out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let status = if healthy {
-            "✓ CLI Turbo mode:"
+            "✓ CLI permission mode:"
         } else {
-            "✗ CLI Turbo mode:"
+            "✗ CLI permission mode:"
         };
         assert!(stdout.contains(status), "{stdout}");
         assert!(stdout.contains(diagnostic), "{stdout}");
-        assert_eq!(stdout.contains("Expected always-proceed with terminal sandbox off. Run: any-auto install --agents agy-cli"), !healthy, "{stdout}");
         assert_eq!(fs::read_to_string(&path).ok().as_deref(), contents);
         assert!(!home.path().join(".gemini/config/hooks.json").exists());
     }

@@ -120,7 +120,7 @@ impl Collector {
                 if data["stage"] == "reviewer"
                     && matches!(
                         data["output"]["decision"].as_str(),
-                        Some("allow" | "deny" | "ask" | "force_ask")
+                        Some("allow" | "auto_approve" | "deny" | "ask" | "force_ask")
                     )
                 {
                     request.completed = Some((timestamp, data["duration_ms"].as_u64()));

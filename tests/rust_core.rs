@@ -1,6 +1,6 @@
 use any_auto::{
     parser,
-    pipeline::{Breaker, blacklist, read_only},
+    pipeline::{Breaker, blacklist, is_sensitive_path, read_only},
     policy::parse,
 };
 use serde_json::json;
@@ -56,7 +56,22 @@ fn bash_and_permission_overrides() {
     );
     assert_eq!(
         parser::overrides("edit_file", &json!({"TargetFile":"/tmp/test"})),
-        ["file(/tmp/test)"]
+        ["write_file(/tmp/test)"]
+    );
+    assert_eq!(
+        parser::overrides("write_file", &json!({"Path":"/tmp/new.rs"})),
+        ["write_file(/tmp/new.rs)"]
+    );
+    assert_eq!(
+        parser::overrides("read_file", &json!({"Path":"/tmp/read.rs"})),
+        ["read_file(/tmp/read.rs)"]
+    );
+    assert_eq!(
+        parser::overrides(
+            "call_mcp_tool",
+            &json!({"ServerName":"chrome-devtools","ToolName":"navigate_page"})
+        ),
+        ["mcp(chrome-devtools/navigate_page)"]
     );
     let text = format!("echo {}", "中".repeat(100));
     assert_eq!(
@@ -93,7 +108,30 @@ fn deterministic_policies() {
         assert!(blacklist(cmd).is_none(), "{cmd}");
     }
     assert!(read_only("view_file"));
+    assert!(read_only("read_file"));
+    assert!(read_only("update_focus"));
+    assert!(read_only("update_steps"));
     assert!(!read_only("run_command"));
+    assert!(!read_only("write_file"));
+    for sensitive in [
+        "/project/.env",
+        "/project/.env.prod",
+        "/Users/alice/.ssh/id_rsa",
+        "/Users/alice/.aws/credentials",
+        "/Users/alice/.gemini/config/config.json",
+        "/Users/alice/.config/gh/hosts.yml",
+        "/tmp/server.key",
+    ] {
+        assert!(is_sensitive_path(sensitive), "{sensitive}");
+    }
+    for safe in [
+        "/project/src/main.rs",
+        "/project/.env.example",
+        "/project/.env.sample",
+        "/project/README.md",
+    ] {
+        assert!(!is_sensitive_path(safe), "{safe}");
+    }
 }
 #[test]
 fn tolerant_review_fails_closed() {
@@ -207,7 +245,7 @@ fn shell_syntax_regressions() {
     for tool in ["write_to_file", "replace_file_content", "edit_file"] {
         assert_eq!(
             parser::overrides(tool, &json!({"target_file":"/tmp/file"})),
-            ["file(/tmp/file)"]
+            ["write_file(/tmp/file)"]
         );
         assert!(parser::overrides(tool, &json!({})).is_empty());
     }

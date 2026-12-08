@@ -38,14 +38,104 @@ pub fn blacklist(command: &str) -> Option<String> {
 pub fn read_only(tool: &str) -> bool {
     matches!(
         tool,
-        "view_file"
+        "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
             | "grep_search"
             | "find_by_name"
             | "list_dir"
             | "read_url_content"
             | "search_web"
             | "read_browser_page"
+            | "list_resources"
+            | "read_resource"
+            | "list_plugin_accounts"
+            | "search_marketplace"
+            | "update_focus"
+            | "update_steps"
+            | "ask_question"
     )
+}
+
+/// Sensitive credential and host-configuration paths must go through AI review
+/// instead of bypassing on the read-only fast path.
+pub fn is_sensitive_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let basename = normalized.rsplit('/').next().unwrap_or("");
+    if (basename == ".env" || basename.starts_with(".env."))
+        && !matches!(
+            basename,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        )
+    {
+        return true;
+    }
+    if matches!(
+        basename,
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "credentials"
+            | "credentials.json"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+    ) || basename.ends_with(".pem")
+        || basename.ends_with(".p12")
+        || basename.ends_with(".pfx")
+        || basename.ends_with(".key")
+    {
+        return true;
+    }
+    [
+        "/.ssh/",
+        "/.aws/",
+        "/.kube/",
+        "/.gnupg/",
+        "/.config/gh/",
+        "/.gemini/config/",
+        "/.docker/config.json",
+        "/etc/shadow",
+        "/etc/sudoers",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle) || normalized.ends_with(needle.trim_end_matches('/')))
+}
+
+fn read_only_allowed(tool: &str, args: &Value) -> bool {
+    if !read_only(tool) {
+        return false;
+    }
+    if matches!(tool, "read_file" | "view_file") {
+        let path = ["Path", "AbsolutePath", "TargetFile", "target_file", "path"]
+            .into_iter()
+            .find_map(|key| args[key].as_str())
+            .unwrap_or("");
+        if !path.is_empty() && is_sensitive_path(path) {
+            return false;
+        }
+    }
+    true
+}
+
+fn wire_allow_decision() -> String {
+    if config::mode() == config::Mode::Pi {
+        return "allow".into();
+    }
+    config::reviewer_config()
+        .map(|c| c.approver.agy_allow_decision)
+        .unwrap_or_else(|_| "auto_approve".into())
+}
+
+fn wire_uncertain_decision() -> String {
+    if config::mode() == config::Mode::Pi {
+        return "deny".into();
+    }
+    config::reviewer_config()
+        .map(|c| c.approver.uncertain_decision)
+        .unwrap_or_else(|_| "deny".into())
 }
 fn lock_busy(error: &anyhow::Error) -> bool {
     error
@@ -166,7 +256,7 @@ impl Breaker {
 }
 pub fn result(decision: &str, reason: &str, tool: &str, grants: Option<Vec<String>>) -> Value {
     let tag = match decision {
-        "allow" => "ALLOWED",
+        "allow" | "auto_approve" => "ALLOWED",
         "deny" => "DENIED",
         _ => "REVIEW REQUIRED",
     };
@@ -197,7 +287,7 @@ pub fn result(decision: &str, reason: &str, tool: &str, grants: Option<Vec<Strin
         .is_empty()
     {
         let color = match decision {
-            "allow" => 32,
+            "allow" | "auto_approve" => 32,
             "deny" => 31,
             _ => 33,
         };
@@ -282,13 +372,15 @@ async fn evaluate_inner(
         );
     }
     let args = &payload["toolCall"]["args"];
-    if read_only(tool) {
+    if read_only_allowed(tool, args) {
         *stage = "whitelist";
+        let allow_decision = wire_allow_decision();
+        let grants = parser::overrides(tool, args);
         return result(
-            "allow",
+            &allow_decision,
             "Read-only tool automatically approved.",
             tool,
-            Some(vec![]),
+            Some(grants),
         );
     }
     if tool == "run_command"
@@ -332,7 +424,11 @@ async fn evaluate_inner(
         match update {
             Ok(Some(reason)) => {
                 *stage = "circuit_breaker";
-                return result("deny", &reason, tool, None);
+                let decision = match wire_uncertain_decision().as_str() {
+                    "ask" | "force_ask" => "force_ask",
+                    _ => "deny",
+                };
+                return result(decision, &reason, tool, None);
             }
             Ok(None) => {}
             Err(error) => {
@@ -373,12 +469,23 @@ async fn evaluate_inner(
     }
     let grants = (assessment.outcome == crate::policy::Outcome::Allow)
         .then(|| parser::overrides(tool, args));
-    result(
-        assessment.outcome.as_str(),
-        &assessment.rationale,
-        tool,
-        grants,
-    )
+    let wire_decision = match assessment.outcome {
+        crate::policy::Outcome::Allow => wire_allow_decision(),
+        crate::policy::Outcome::Deny => {
+            let is_uncertain = assessment
+                .reviewer
+                .as_ref()
+                .and_then(|r| r["rule_id"].as_str())
+                == Some("confirmation_or_uncertainty");
+            if is_uncertain && assessment.error_stage.is_none() {
+                wire_uncertain_decision()
+            } else {
+                "deny".into()
+            }
+        }
+        other => other.as_str().into(),
+    };
+    result(&wire_decision, &assessment.rationale, tool, grants)
 }
 
 /// Compatibility endpoint for previously installed PostToolUse hooks.
@@ -389,13 +496,23 @@ pub async fn post_tool(_payload: &Value) -> Result<()> {
 
 fn normalize(payload: &Value) -> Value {
     let mut value = payload.clone();
-    if config::mode() != config::Mode::Pi
-        && value["authorization"].is_null()
-        && value["transcriptPath"].is_string()
-    {
-        let (auth, diagnostics) = crate::authorization::from_agy_hook_with_diagnostics(payload);
-        value["authorization"] = auth;
-        value["authorization_collection"] = diagnostics;
+    if config::mode() != config::Mode::Pi {
+        if value["toolCall"]["args"]["Cwd"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(cwd) = value["cwd"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+            && let Some(args) = value["toolCall"]["args"].as_object_mut()
+        {
+            args.insert("Cwd".into(), json!(cwd));
+        }
+        if value["authorization"].is_null() && value["transcriptPath"].is_string() {
+            let (auth, diagnostics) = crate::authorization::from_agy_hook_with_diagnostics(payload);
+            value["authorization"] = auth;
+            value["authorization_collection"] = diagnostics;
+        }
     }
     if config::mode() == config::Mode::Pi {
         value["original_tool"] = payload["toolCall"].clone();

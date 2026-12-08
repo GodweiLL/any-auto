@@ -55,9 +55,10 @@ fn selective_removal_dry_run_and_idempotence_preserve_user_data() {
     assert!(home.join(".pi/agent/extensions/any-auto.ts").exists());
     ok(home, &["uninstall", "--agents", "agy-cli,pi,agy-cli"]);
     assert!(!home.join(".pi/agent/extensions/any-auto.ts").exists());
+    // Shared hooks.json stays enabled while agy-desktop is still installed.
     let hooks: serde_json::Value =
         serde_json::from_slice(&fs::read(home.join(".gemini/config/hooks.json")).unwrap()).unwrap();
-    assert!(hooks.get("any-auto").is_none());
+    assert!(hooks.get("any-auto").is_some());
     assert_eq!(hooks["other"]["enabled"], true);
     assert!(
         home.join(".gemini/config/sidecars/approver/sidecar.json")
@@ -65,6 +66,10 @@ fn selective_removal_dry_run_and_idempotence_preserve_user_data() {
     );
     assert!(ok(home, &["uninstall", "--agents", "pi"]).contains("already uninstalled"));
     ok(home, &["uninstall", "--all"]);
+    let hooks: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.join(".gemini/config/hooks.json")).unwrap()).unwrap();
+    assert!(hooks.get("any-auto").is_none());
+    assert_eq!(hooks["other"]["enabled"], true);
     for name in [
         "sidecars/approver/sidecar.json",
         "sidecars/any-auto/approver/sidecar.json",

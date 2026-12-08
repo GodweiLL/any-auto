@@ -239,11 +239,14 @@ fn summary(entry: &Value, filter: &Filter) -> Option<Value> {
     {
         return None;
     }
-    if filter
-        .decision
-        .as_deref()
-        .is_some_and(|s| d["output"]["decision"] != s)
-        || filter.tool.as_deref().is_some_and(|s| d["tool"] != s)
+    if filter.decision.as_deref().is_some_and(|s| {
+        let actual = d["output"]["decision"].as_str().unwrap_or("");
+        if s == "allow" {
+            !matches!(actual, "allow" | "auto_approve")
+        } else {
+            actual != s
+        }
+    }) || filter.tool.as_deref().is_some_and(|s| d["tool"] != s)
         || filter
             .conversation
             .as_deref()

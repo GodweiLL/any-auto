@@ -11,8 +11,16 @@ use std::{
     process::{Command, Stdio},
 };
 
-const RELEASES: &str = "https://github.com/jjyr/any-auto/releases";
+const DEFAULT_RELEASES: &str = "https://github.com/GodweiLL/any-auto/releases";
 const NAME: &str = "any-auto";
+
+fn releases_base() -> String {
+    std::env::var("ANY_AUTO_RELEASES_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASES.to_owned())
+}
 
 fn run(command: &mut Command) -> Result<()> {
     let status = command
@@ -144,15 +152,16 @@ fn installed_scope() -> Result<(bool, bool)> {
 fn release_update(executable: &Path, version: Option<&str>) -> Result<()> {
     let target = target()?;
     let scratch = tempfile::tempdir()?;
+    let releases = releases_base();
     let version = match version {
         Some(version) => stable_version(version)?,
         None => {
             let url = fetch(
-                &format!("{RELEASES}/latest"),
+                &format!("{releases}/latest"),
                 &scratch.path().join("latest"),
             )?;
             stable_version(
-                url.strip_prefix(&format!("{RELEASES}/tag/"))
+                url.strip_prefix(&format!("{releases}/tag/"))
                     .context("Cannot resolve latest stable release")?,
             )?
         }
@@ -161,11 +170,11 @@ fn release_update(executable: &Path, version: Option<&str>) -> Result<()> {
     let archive_path = scratch.path().join(&asset);
     println!("Downloading {asset}");
     fetch(
-        &format!("{RELEASES}/download/v{version}/{asset}"),
+        &format!("{releases}/download/v{version}/{asset}"),
         &archive_path,
     )?;
     let sums = scratch.path().join("SHA256SUMS");
-    fetch(&format!("{RELEASES}/download/v{version}/SHA256SUMS"), &sums)?;
+    fetch(&format!("{releases}/download/v{version}/SHA256SUMS"), &sums)?;
     let sums = fs::read_to_string(sums)?;
     let hashes: Vec<_> = sums
         .lines()

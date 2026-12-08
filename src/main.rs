@@ -57,7 +57,7 @@ enum Commands {
         command: Option<LogsCommand>,
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
         limit: u32,
-        #[arg(long, value_parser = ["allow", "deny", "ask", "force_ask"])]
+        #[arg(long, value_parser = ["allow", "auto_approve", "deny", "ask", "force_ask"])]
         decision: Option<String>,
         #[arg(long)]
         tool: Option<String>,

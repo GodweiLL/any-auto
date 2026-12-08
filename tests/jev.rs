@@ -794,7 +794,7 @@ fn agy_format_and_test_uses_user_request_from_hook_transcript() {
         String::from_utf8_lossy(&output.stderr)
     );
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["decision"], "allow", "{result}");
+    assert_eq!(result["decision"], "auto_approve", "{result}");
     let requests = worker.join().unwrap();
     let state = &requests[0].1["state"];
     assert_eq!(
@@ -841,7 +841,12 @@ fn workspace_listing_is_reviewed_by_jev_with_user_context() {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(result["decision"], "allow", "{agent}: {result}");
+        let expected_decision = if agent == "pi" {
+            "allow"
+        } else {
+            "auto_approve"
+        };
+        assert_eq!(result["decision"], expected_decision, "{agent}: {result}");
         assert!(
             result["reason"]
                 .as_str()

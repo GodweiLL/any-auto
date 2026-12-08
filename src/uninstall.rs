@@ -38,7 +38,27 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) => Err(e).with_context(|| format!("Cannot read {}", path.display())),
     }
 }
-fn plan(agent: Agent) -> Result<Vec<Change>> {
+fn plan_hooks_removal() -> Result<Option<Change>> {
+    let path = config::home().join(".gemini/config/hooks.json");
+    let Some(before) = read(&path)? else {
+        return Ok(None);
+    };
+    let mut value: Value = serde_json::from_slice(&before)
+        .with_context(|| format!("Invalid JSON in {}", path.display()))?;
+    let root = value
+        .as_object_mut()
+        .context("Expected configuration object")?;
+    if root.remove("any-auto").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Change {
+        path,
+        before,
+        after: Some(serde_json::to_vec_pretty(&value)?),
+    }))
+}
+
+fn plan(agent: Agent, remove_shared_hook: bool) -> Result<Vec<Change>> {
     let base = config::home().join(".gemini/config");
     let mut changes = Vec::new();
     if agent == Agent::Pi {
@@ -52,20 +72,36 @@ fn plan(agent: Agent) -> Result<Vec<Change>> {
         }
         return Ok(changes);
     }
-    let path = base.join(if agent == Agent::AgyCli {
-        "hooks.json"
-    } else {
-        "config.json"
-    });
+    if agent == Agent::AgyCli {
+        // Restore native review before removing the CLI approval hook.
+        let settings = config::home().join(".gemini/antigravity-cli/settings.json");
+        if let Some(original) = read(&settings)? {
+            let mut value: Value = serde_json::from_slice(&original)
+                .with_context(|| format!("Invalid JSON in {}", settings.display()))?;
+            ensure!(value.is_object(), "Expected CLI settings object");
+            if value["toolPermission"] == "always-proceed" {
+                value["toolPermission"] = Value::String("request-review".into());
+                changes.push(Change {
+                    path: settings,
+                    before: original,
+                    after: Some(serde_json::to_vec_pretty(&value)?),
+                });
+            }
+        }
+        if remove_shared_hook && let Some(hook_change) = plan_hooks_removal()? {
+            changes.push(hook_change);
+        }
+        return Ok(changes);
+    }
+    // Agent::AgyDesktop
+    let path = base.join("config.json");
     if let Some(before) = read(&path)? {
         let mut value: Value = serde_json::from_slice(&before)
             .with_context(|| format!("Invalid JSON in {}", path.display()))?;
         let root = value
             .as_object_mut()
             .context("Expected configuration object")?;
-        let removed = if agent == Agent::AgyCli {
-            root.remove("any-auto").is_some()
-        } else if let Some(sidecars) = root.get_mut("sidecars") {
+        let removed = if let Some(sidecars) = root.get_mut("sidecars") {
             sidecars
                 .as_object_mut()
                 .context("Expected sidecars object")?
@@ -75,23 +111,6 @@ fn plan(agent: Agent) -> Result<Vec<Change>> {
             false
         };
         if removed {
-            // Restore native review before removing the CLI approval hook.
-            if agent == Agent::AgyCli {
-                let settings = config::home().join(".gemini/antigravity-cli/settings.json");
-                if let Some(original) = read(&settings)? {
-                    let mut value: Value = serde_json::from_slice(&original)
-                        .with_context(|| format!("Invalid JSON in {}", settings.display()))?;
-                    ensure!(value.is_object(), "Expected CLI settings object");
-                    if value["toolPermission"] == "always-proceed" {
-                        value["toolPermission"] = Value::String("request-review".into());
-                        changes.push(Change {
-                            path: settings,
-                            before: original,
-                            after: Some(serde_json::to_vec_pretty(&value)?),
-                        });
-                    }
-                }
-            }
             changes.push(Change {
                 path,
                 before,
@@ -99,43 +118,47 @@ fn plan(agent: Agent) -> Result<Vec<Change>> {
             });
         }
     }
-    if agent == Agent::AgyDesktop {
-        for relative in [
-            "sidecars/approver/sidecar.json",
-            "sidecars/any-auto/approver/sidecar.json",
-        ] {
-            let path = base.join(relative);
-            if let Some(before) = read(&path)? {
-                let value: Value = serde_json::from_slice(&before)
-                    .with_context(|| format!("Invalid JSON in {}", path.display()))?;
-                let owned = value["name"] == "approver"
-                    && value["args"] == serde_json::json!(["daemon", "start"])
-                    && value["command"]
-                        .as_str()
-                        .is_some_and(|s| Path::new(s).file_name().is_some_and(|n| n == "any-auto"));
-                if owned {
-                    changes.push(Change {
-                        path,
-                        before,
-                        after: None,
-                    });
-                } else {
-                    bail!(
-                        "Cannot verify any-auto ownership of {}; leaving integrations unchanged",
-                        path.display()
-                    );
-                }
+    for relative in [
+        "sidecars/approver/sidecar.json",
+        "sidecars/any-auto/approver/sidecar.json",
+    ] {
+        let path = base.join(relative);
+        if let Some(before) = read(&path)? {
+            let value: Value = serde_json::from_slice(&before)
+                .with_context(|| format!("Invalid JSON in {}", path.display()))?;
+            let owned = value["name"] == "approver"
+                && value["args"] == serde_json::json!(["daemon", "start"])
+                && value["command"]
+                    .as_str()
+                    .is_some_and(|s| Path::new(s).file_name().is_some_and(|n| n == "any-auto"));
+            if owned {
+                changes.push(Change {
+                    path,
+                    before,
+                    after: None,
+                });
+            } else {
+                bail!(
+                    "Cannot verify any-auto ownership of {}; leaving integrations unchanged",
+                    path.display()
+                );
             }
         }
+    }
+    if remove_shared_hook
+        && !changes.is_empty()
+        && let Some(hook_change) = plan_hooks_removal()?
+    {
+        changes.push(hook_change);
     }
     Ok(changes)
 }
 
 pub async fn run(options: Options) -> Result<()> {
-    // Inspect all integrations before writing, including orphaned desktop manifests.
-    let plans: Vec<_> = AGENTS
+    // Inspect all integrations first to determine what is installed and validate files.
+    let initial_plans: Vec<_> = AGENTS
         .into_iter()
-        .map(|agent| Ok((agent, plan(agent)?)))
+        .map(|agent| Ok((agent, plan(agent, true)?)))
         .collect::<Result<_>>()?;
     let interactive = options.agents.is_empty() && !options.all && !options.dry_run;
     let selected = if interactive {
@@ -143,7 +166,7 @@ pub async fn run(options: Options) -> Result<()> {
             std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
             "Uninstall requires a terminal. Use --agents or --all for noninteractive removal."
         );
-        let installed: Vec<_> = plans
+        let installed: Vec<_> = initial_plans
             .iter()
             .filter(|(_, changes)| !changes.is_empty())
             .map(|(agent, _)| *agent)
@@ -180,6 +203,27 @@ pub async fn run(options: Options) -> Result<()> {
         println!("Nothing selected. No changes made.");
         return Ok(());
     }
+    // Shared hooks.json is removed only when no Antigravity integration remains active.
+    let cli_selected = selected.contains(&Agent::AgyCli);
+    let desktop_selected = selected.contains(&Agent::AgyDesktop);
+    let desktop_installed = crate::install::agy::is_desktop_sidecar_installed();
+    let cli_settings_exist = config::home()
+        .join(".gemini/antigravity-cli/settings.json")
+        .exists();
+    let remove_hook_with_cli = cli_selected && (desktop_selected || !desktop_installed);
+    let remove_hook_with_desktop =
+        desktop_selected && !remove_hook_with_cli && (cli_selected || !cli_settings_exist);
+    let plans: Vec<_> = AGENTS
+        .into_iter()
+        .map(|agent| {
+            let remove_hook = match agent {
+                Agent::AgyCli => remove_hook_with_cli,
+                Agent::AgyDesktop => remove_hook_with_desktop,
+                Agent::Pi => false,
+            };
+            Ok((agent, plan(agent, remove_hook)?))
+        })
+        .collect::<Result<_>>()?;
     println!("\nUninstall summary");
     let mut changes = Vec::new();
     let mut removed = Vec::new();
@@ -215,9 +259,14 @@ pub async fn run(options: Options) -> Result<()> {
             "Before removing the CLI hook, change Turbo (always-proceed) to request-review. Terminal sandbox settings are preserved."
         );
     }
-    let none_remaining = plans
-        .iter()
-        .all(|(agent, planned)| selected.contains(agent) || planned.is_empty());
+    let removing_hooks = remove_hook_with_cli || remove_hook_with_desktop;
+    let pi_remaining = !selected.contains(&Agent::Pi) && pi_extension().exists();
+    let desktop_remaining = !selected.contains(&Agent::AgyDesktop)
+        && crate::install::agy::is_desktop_sidecar_installed();
+    let cli_remaining = !selected.contains(&Agent::AgyCli)
+        && crate::install::agy::is_cli_installed()
+        && !removing_hooks;
+    let none_remaining = !pi_remaining && !desktop_remaining && !cli_remaining;
     if none_remaining {
         println!("No integrations will remain; stop the shared daemon if running.");
     }

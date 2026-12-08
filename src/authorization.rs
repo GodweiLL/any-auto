@@ -24,7 +24,6 @@ pub(crate) fn from_agy_hook_with_diagnostics(payload: &Value) -> (Value, Value) 
     (auth, diagnostics)
 }
 fn collect(payload: &Value, diagnostics: &mut Value) -> Option<Value> {
-    let transcript = Path::new(payload["transcriptPath"].as_str()?);
     let artifact = Path::new(payload["artifactDirectoryPath"].as_str()?);
     let conversation = payload["conversationId"].as_str()?;
     let current_step = payload["stepIdx"].as_u64()?;
@@ -33,11 +32,87 @@ fn collect(payload: &Value, diagnostics: &mut Value) -> Option<Value> {
         return None;
     }
     let root = artifact.canonicalize().ok()?;
-    let expected = root.join(".system_generated/logs/transcript_full.jsonl");
-    let path = transcript.canonicalize().ok()?;
-    if path != expected {
-        return None;
+    let logs_dir = root.join(".system_generated/logs");
+    let expected_full = logs_dir.join("transcript_full.jsonl");
+    let expected_compact = logs_dir.join("transcript.jsonl");
+    let transcript_str = payload["transcriptPath"].as_str()?;
+    let transcript = Path::new(transcript_str);
+
+    // Antigravity 2.0+ passes transcript.jsonl in hook payloads; older builds pass
+    // transcript_full.jsonl. Accept either under the verified conversation logs dir,
+    // preferring the sibling transcript_full.jsonl when present to avoid truncation.
+    let resolved_path = match transcript.canonicalize() {
+        Ok(path) if path == expected_full => Some(path),
+        Ok(path) if path == expected_compact => {
+            if let Ok(full) = expected_full.canonicalize()
+                && full == expected_full
+                && full.is_file()
+            {
+                diagnostics["transcript_upgraded_to_full"] = json!(true);
+                Some(full)
+            } else {
+                Some(path)
+            }
+        }
+        Ok(_) => return None,
+        Err(_) => {
+            // Transcript file may not be flushed yet on step 0; verify the lexical path
+            // still targets this conversation's logs directory before falling back.
+            if transcript == expected_full || transcript == expected_compact {
+                None
+            } else {
+                return None;
+            }
+        }
+    };
+
+    if let Some(path) = resolved_path
+        && let Some(result) = collect_from_file(&path, conversation, current_step, diagnostics)
+    {
+        return Some(result);
     }
+
+    // Fallback: when transcript has not yet flushed a USER_INPUT entry (e.g. first
+    // tool call of a new Desktop session), use host-supplied lastUserInput.
+    if let Some(last_input) = payload["lastUserInput"].as_str() {
+        let cleaned = strip_user_request_wrapper(last_input);
+        if !cleaned.trim().is_empty() {
+            diagnostics["source"] = json!("agy_last_user_input");
+            diagnostics["selected_message_count"] = json!(1);
+            let latest = json!({
+                "id": format!("{conversation}:last_user_input"),
+                "role": "user",
+                "text": cleaned,
+                "source": "agy_last_user_input"
+            });
+            let result = json!({
+                "availability": "available",
+                "latest_user_message": latest,
+                "relevant_prior_messages": []
+            });
+            diagnostics["selected_serialized_bytes"] = json!(result.to_string().len());
+            return Some(result);
+        }
+    }
+
+    None
+}
+
+fn strip_user_request_wrapper(content: &str) -> &str {
+    if let Some(rest) = content.strip_prefix("<USER_REQUEST>\n")
+        && let Some((inner, _)) = rest.split_once("\n</USER_REQUEST>")
+    {
+        return inner;
+    }
+    content
+}
+
+fn collect_from_file(
+    path: &Path,
+    conversation: &str,
+    current_step: u64,
+    diagnostics: &mut Value,
+) -> Option<Value> {
     // Read the tail: old transcript growth must not hide the latest user request.
     let mut file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
@@ -217,5 +292,63 @@ mod tests {
         payload["conversationId"] = json!("other");
         assert_eq!(from_agy_hook(&payload)["availability"], "unavailable");
         assert_eq!(from_agy_hook(&json!({}))["availability"], "unavailable");
+    }
+
+    #[test]
+    fn compact_transcript_jsonl_is_accepted_and_prefers_sibling_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("conv-2");
+        let logs = artifact.join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let compact = logs.join("transcript.jsonl");
+        let record = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\ncompact request\n</USER_REQUEST>"});
+        std::fs::write(&compact, record.to_string()).unwrap();
+        let payload = json!({
+            "conversationId": "conv-2",
+            "stepIdx": 3,
+            "artifactDirectoryPath": artifact,
+            "transcriptPath": compact
+        });
+        let (auth, diag) = from_agy_hook_with_diagnostics(&payload);
+        assert_eq!(auth["availability"], "available");
+        assert_eq!(auth["latest_user_message"]["text"], "compact request");
+        assert!(diag.get("transcript_upgraded_to_full").is_none());
+
+        // When transcript_full.jsonl also exists, prefer it to avoid truncation.
+        let full = logs.join("transcript_full.jsonl");
+        let full_record = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\nfull untruncated request\n</USER_REQUEST>"});
+        std::fs::write(&full, full_record.to_string()).unwrap();
+        let (auth, diag) = from_agy_hook_with_diagnostics(&payload);
+        assert_eq!(auth["availability"], "available");
+        assert_eq!(
+            auth["latest_user_message"]["text"],
+            "full untruncated request"
+        );
+        assert_eq!(diag["transcript_upgraded_to_full"], true);
+    }
+
+    #[test]
+    fn last_user_input_fallback_works_only_for_verified_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("conv-first");
+        let logs = artifact.join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let compact = logs.join("transcript.jsonl");
+        std::fs::write(&compact, "").unwrap();
+        let mut payload = json!({
+            "conversationId": "conv-first",
+            "stepIdx": 1,
+            "artifactDirectoryPath": artifact,
+            "transcriptPath": compact,
+            "lastUserInput": "Run unit tests"
+        });
+        let (auth, diag) = from_agy_hook_with_diagnostics(&payload);
+        assert_eq!(auth["availability"], "available");
+        assert_eq!(auth["latest_user_message"]["text"], "Run unit tests");
+        assert_eq!(diag["source"], "agy_last_user_input");
+
+        // Foreign conversation ID must still fail closed.
+        payload["conversationId"] = json!("wrong-conv");
+        assert_eq!(from_agy_hook(&payload)["availability"], "unavailable");
     }
 }

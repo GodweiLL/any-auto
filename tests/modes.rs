@@ -160,8 +160,8 @@ fn shared_daemon_routes_agents_and_resets_independently() {
     assert_eq!(cli["pid"], sidecar["pid"]);
     assert_eq!(cli["socket"], sidecar["socket"]);
     assert_eq!(h.run(&["daemon", "start"])["pid"], cli["pid"]);
-    assert_eq!(h.hook(Some("cli"), true)["decision"], "allow");
-    assert_eq!(h.hook(Some("sidecar"), false)["decision"], "allow");
+    assert_eq!(h.hook(Some("cli"), true)["decision"], "auto_approve");
+    assert_eq!(h.hook(Some("sidecar"), false)["decision"], "auto_approve");
     assert_eq!(
         fs::read_to_string(h.dir.path().join("agy-calls")).unwrap(),
         "new\nsend\nsend\n"
@@ -190,7 +190,7 @@ fn shared_daemon_routes_agents_and_resets_independently() {
         .join("reviewer_session.json")
         .exists()
     );
-    assert_eq!(h.hook(None, false)["decision"], "allow");
+    assert_eq!(h.hook(None, false)["decision"], "auto_approve");
     let records = h.run(&["logs", "--no-group", "--json"]);
     assert!(
         records
@@ -222,7 +222,7 @@ fn cli_errors_fail_closed_without_switching_backend_and_breakers_are_separate() 
             assert_eq!(h.hook(None, false)["decision"], "deny");
         }
         assert_eq!(h.hook(None, false)["decision"], "deny");
-        assert_eq!(h.hook(None, true)["decision"], "allow");
+        assert_eq!(h.hook(None, true)["decision"], "auto_approve");
     }
 }
 
@@ -236,7 +236,7 @@ fn cli_model_and_prompt_are_passed_as_single_arguments() {
         "prompt = 'custom $(do-not-execute) prompt'\n[approver]\nmodel = 'gemini-3.8-flash-high'\n",
     )
     .unwrap();
-    assert_eq!(h.hook(None, false)["decision"], "allow");
+    assert_eq!(h.hook(None, false)["decision"], "auto_approve");
     let args = fs::read_to_string(h.dir.path().join("agy-args")).unwrap();
     assert!(args.contains("custom $(do-not-execute) prompt"));
     assert!(args.contains("--model\ngemini-3.8-flash-high\n"));
@@ -247,7 +247,7 @@ fn cli_model_and_prompt_are_passed_as_single_arguments() {
 #[test]
 fn cli_cached_session_failure_recreates_only_cli_session() {
     let h = Agent::new();
-    assert_eq!(h.hook(None, false)["decision"], "allow");
+    assert_eq!(h.hook(None, false)["decision"], "auto_approve");
     h.run(&["daemon", "stop", "--agent", "agy-cli"]);
     let path =
         any_auto::sessions::directory(&h.dir.path().join("state/cli"), "same-user-conversation")
@@ -255,8 +255,8 @@ fn cli_cached_session_failure_recreates_only_cli_session() {
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["conversationId"] = json!("expired");
     fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
-    assert_eq!(h.hook(None, true)["decision"], "allow");
-    assert_eq!(h.hook(None, false)["decision"], "allow");
+    assert_eq!(h.hook(None, true)["decision"], "auto_approve");
+    assert_eq!(h.hook(None, false)["decision"], "auto_approve");
     let records = h.run(&["logs", "--no-group", "--json"]);
     let trace = h.run(&["logs", "show", records[0]["id"].as_str().unwrap()]);
     assert!(
@@ -312,10 +312,10 @@ if [ "$resume" = no ]; then turn=1; else read -r turn < "$HOME/turn"; turn=$((tu
 printf '%s\n' "$turn" > "$HOME/turn"
 printf '{"status":"SUCCESS","conversation_id":"usage-session","num_turns":%s,"usage":{"input_tokens":%s,"output_tokens":%s},"response":"%s"}\n' "$turn" "$((turn * 100))" "$((turn * 10))" '{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"permitted\",\"rationale\":\"Fixture assessment\"}'
 "#);
-    assert_eq!(h.hook(Some("cli"), false)["decision"], "allow");
-    assert_eq!(h.hook(Some("cli"), false)["decision"], "allow");
+    assert_eq!(h.hook(Some("cli"), false)["decision"], "auto_approve");
+    assert_eq!(h.hook(Some("cli"), false)["decision"], "auto_approve");
     h.run(&["daemon", "stop", "--agent", "agy-cli"]);
-    assert_eq!(h.hook(Some("cli"), false)["decision"], "allow");
+    assert_eq!(h.hook(Some("cli"), false)["decision"], "auto_approve");
     let out = h
         .command()
         .args(["stats", "--agent", "agy-cli", "--no-group"])
@@ -371,7 +371,7 @@ printf '{"status":"SUCCESS","conversation_id":"usage-session","num_turns":%s,"us
             json!({"input_tokens":100,"output_tokens":10})
         );
     }
-    assert_eq!(h.hook(Some("sidecar"), false)["decision"], "allow");
+    assert_eq!(h.hook(Some("sidecar"), false)["decision"], "auto_approve");
     let all = h.command().args(["stats", "--no-group"]).output().unwrap();
     let all = String::from_utf8(all.stdout).unwrap();
     assert!(all.contains("N/A"));
@@ -430,7 +430,7 @@ esac
     for child in children {
         let output = child.wait_with_output().unwrap();
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["decision"], "allow", "{value}");
+        assert_eq!(value["decision"], "auto_approve", "{value}");
     }
     let status = h.run(&["daemon", "status"]);
     assert_eq!(status["pid"], pid);
@@ -439,4 +439,62 @@ esac
     assert!(!logs.to_string().contains("secret-one"));
     assert!(!logs.to_string().contains("secret-two"));
     assert_eq!(logs.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn uncertain_decision_force_ask_prompts_without_weakening_prohibited_denials() {
+    let h = Agent::new();
+    let config_dir = h.dir.path().join(".config/any-auto");
+    fs::write(
+        config_dir.join("config.toml"),
+        "[agents.agy-desktop.approver]\nprovider = \"agentapi\"\nuncertain_decision = \"force_ask\"\n",
+    )
+    .unwrap();
+    h.mock(
+        "agentapi",
+        r#"
+case "$1" in
+ new-conversation) echo '{"conversationId":"u-session"}';;
+ send-message)
+   case "$3" in
+     *needs_confirm*)
+       echo '{"response":"{\"risk\":\"high\",\"authorization\":\"low\",\"policy\":\"needs_confirmation\",\"rationale\":\"Needs user review\"}"}'
+       ;;
+     *)
+       echo '{"response":"{\"risk\":\"critical\",\"authorization\":\"low\",\"policy\":\"prohibited\",\"rationale\":\"Blocked\"}"}'
+       ;;
+   esac
+   ;;
+ *) exit 3;;
+esac
+"#,
+    );
+    let call = |cmd_line: &str| {
+        let mut child = h
+            .command()
+            .args(["hook", "--agent", "agy-desktop"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({
+                    "conversationId": "uncertain-conv",
+                    "authorization": support::authorization(),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_line}}
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(call("echo needs_confirm")["decision"], "force_ask");
+    assert_eq!(call("echo prohibited_action")["decision"], "deny");
 }

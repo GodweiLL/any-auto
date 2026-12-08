@@ -271,7 +271,7 @@ fn hook_aliases_special_ids_and_missing_ids_do_not_share_context() {
         let a = h.hook(mode, Some("../../用户/a"), "conversationId", "B1");
         let again = h.hook(mode, Some("../../用户/a"), "conversation_id", "B1");
         let b = h.hook(mode, Some("../../用户?a"), "conversationId", "B1");
-        assert_eq!(a["decision"], "allow");
+        assert_eq!(a["decision"], "auto_approve");
         assert_eq!(a["reason"], again["reason"]);
         assert_ne!(a["reason"], b["reason"]);
         for id in ["../../用户/a", "../../用户?a"] {
@@ -299,12 +299,12 @@ fn hook_aliases_special_ids_and_missing_ids_do_not_share_context() {
         );
         assert_eq!(
             h.hook(mode, Some("../../用户?a"), "conversationId", "B1")["decision"],
-            "allow"
+            "auto_approve"
         );
         let first = h.hook(mode, None, "conversationId", "B1");
         let second = h.hook(mode, Some(" "), "conversationId", "B1");
-        assert_eq!(first["decision"], "allow");
-        assert_eq!(second["decision"], "allow");
+        assert_eq!(first["decision"], "auto_approve");
+        assert_eq!(second["decision"], "auto_approve");
         assert_ne!(first["reason"], second["reason"]);
         assert_eq!(h.run(mode, "status")["cached_sessions"], 2);
         assert_eq!(

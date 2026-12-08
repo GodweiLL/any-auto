@@ -1,10 +1,10 @@
 [package]
 name = "any-auto"
-version = "0.5.5"
+version = "0.6.0"
 edition = "2024"
-description = "Multi-agent approval hooks and persistent reviewers for Antigravity and Pi"
+description = "Multi-agent approval hooks and persistent reviewers for Antigravity 2.0 and Pi"
 license = "MIT"
-repository = "https://github.com/jjyr/any-auto"
+repository = "https://github.com/GodweiLL/any-auto"
 
 [[bin]]
 name = "any-auto"

@@ -95,9 +95,17 @@ pub fn backend_path() -> anyhow::Result<std::ffi::OsString> {
     let mut paths: Vec<PathBuf> = crate::context::var_os("PATH")
         .map(|path| env::split_paths(&path).collect())
         .unwrap_or_default();
-    let fallback = home().join(".gemini/antigravity-cli/bin");
-    if !paths.contains(&fallback) {
-        paths.push(fallback);
+    let home = home();
+    for fallback in [
+        home.join(".gemini/antigravity-cli/bin"),
+        home.join(".local/bin"),
+        home.join(".gemini/antigravity/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ] {
+        if !paths.contains(&fallback) {
+            paths.push(fallback);
+        }
     }
     Ok(env::join_paths(paths)?)
 }
@@ -205,6 +213,8 @@ struct ApproverSettings {
     probability_threshold: Option<f64>,
     diagnostic_snapshot: Option<bool>,
     instructions: Option<JevInstructions>,
+    agy_allow_decision: Option<String>,
+    uncertain_decision: Option<String>,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,6 +267,8 @@ pub struct ApproverConfig {
     pub probability_threshold: f64,
     pub diagnostic_snapshot: bool,
     pub instructions: JevInstructions,
+    pub agy_allow_decision: String,
+    pub uncertain_decision: String,
 }
 impl ApproverConfig {
     pub fn model(&self) -> Option<&str> {
@@ -401,6 +413,8 @@ fn resolve_config(
         "context_budget_bytes",
         "probability_threshold",
         "diagnostic_snapshot",
+        "agy_allow_decision",
+        "uncertain_decision",
         "instructions",
         "instructions.risk",
         "instructions.authorization",
@@ -434,14 +448,21 @@ fn resolve_config(
             request_timeout: settings.request_timeout,
             context_budget_bytes: settings.context_budget_bytes,
             probability_threshold: settings.probability_threshold,
+            agy_allow_decision: settings.agy_allow_decision,
+            uncertain_decision: settings.uncertain_decision,
             ..Default::default()
         };
         sources
             .iter_mut()
             .filter(|(key, _)| {
-                key.as_str() != "request_timeout"
-                    && key.as_str() != "context_budget_bytes"
-                    && key.as_str() != "probability_threshold"
+                !matches!(
+                    key.as_str(),
+                    "request_timeout"
+                        | "context_budget_bytes"
+                        | "probability_threshold"
+                        | "agy_allow_decision"
+                        | "uncertain_decision"
+                )
             })
             .for_each(|(_, s)| *s = "default".into());
     }
@@ -484,6 +505,12 @@ fn resolve_config(
     if agent.diagnostic_snapshot.is_some() {
         settings.diagnostic_snapshot = agent.diagnostic_snapshot;
     }
+    if agent.agy_allow_decision.is_some() {
+        settings.agy_allow_decision = agent.agy_allow_decision;
+    }
+    if agent.uncertain_decision.is_some() {
+        settings.uncertain_decision = agent.uncertain_decision;
+    }
     if let Some(instructions) = agent.instructions {
         settings
             .instructions
@@ -507,9 +534,14 @@ fn resolve_config(
             sources
                 .iter_mut()
                 .filter(|(key, _)| {
-                    key.as_str() != "request_timeout"
-                        && key.as_str() != "context_budget_bytes"
-                        && key.as_str() != "probability_threshold"
+                    !matches!(
+                        key.as_str(),
+                        "request_timeout"
+                            | "context_budget_bytes"
+                            | "probability_threshold"
+                            | "agy_allow_decision"
+                            | "uncertain_decision"
+                    )
                 })
                 .for_each(|(_, s)| *s = "default".into());
         }
@@ -677,6 +709,46 @@ fn resolve_config(
     );
     let request_timeout = settings.request_timeout.unwrap_or(20);
     anyhow::ensure!(request_timeout > 0, "request_timeout must be positive");
+    let agy_allow_decision = if let Ok(value) = crate::context::var("ANY_AUTO_AGY_ALLOW_DECISION")
+        && environment
+        && !value.trim().is_empty()
+    {
+        sources.insert(
+            "agy_allow_decision".into(),
+            "ANY_AUTO_AGY_ALLOW_DECISION".into(),
+        );
+        value.trim().to_owned()
+    } else {
+        settings
+            .agy_allow_decision
+            .unwrap_or_else(|| "auto_approve".into())
+            .trim()
+            .to_owned()
+    };
+    anyhow::ensure!(
+        matches!(agy_allow_decision.as_str(), "auto_approve" | "allow"),
+        "agy_allow_decision must be 'auto_approve' or 'allow'"
+    );
+    let uncertain_decision = if let Ok(value) = crate::context::var("ANY_AUTO_UNCERTAIN_DECISION")
+        && environment
+        && !value.trim().is_empty()
+    {
+        sources.insert(
+            "uncertain_decision".into(),
+            "ANY_AUTO_UNCERTAIN_DECISION".into(),
+        );
+        value.trim().to_owned()
+    } else {
+        settings
+            .uncertain_decision
+            .unwrap_or_else(|| "deny".into())
+            .trim()
+            .to_owned()
+    };
+    anyhow::ensure!(
+        matches!(uncertain_decision.as_str(), "deny" | "ask" | "force_ask"),
+        "uncertain_decision must be 'deny', 'ask', or 'force_ask'"
+    );
     let openai = if provider == Provider::Openai {
         Some(settings.openai.unwrap_or_default().resolve()?)
     } else {
@@ -692,6 +764,8 @@ fn resolve_config(
         probability_threshold,
         diagnostic_snapshot: settings.diagnostic_snapshot.unwrap_or(false),
         instructions,
+        agy_allow_decision,
+        uncertain_decision,
         base_url: settings.base_url.unwrap_or_else(|| {
             if provider == Provider::Jev {
                 "https://api.typesafe.ai/v1"
@@ -795,6 +869,18 @@ fn print_approver(
         "probability_threshold",
         &approver.probability_threshold.to_string(),
     );
+    if agent != "pi" {
+        row(
+            "Allow decision",
+            "agy_allow_decision",
+            &approver.agy_allow_decision,
+        );
+        row(
+            "Uncertain decision",
+            "uncertain_decision",
+            &approver.uncertain_decision,
+        );
+    }
     if approver.provider == Provider::Jev {
         let defaults = crate::prompts::jev_questions(&approver.instructions);
         for key in ["risk", "authorization", "policy"] {

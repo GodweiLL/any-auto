@@ -1,7 +1,9 @@
 # any-auto
 
 [![crates.io](https://img.shields.io/crates/v/any-auto.svg)](https://crates.io/crates/any-auto)
-[![CI](https://github.com/jjyr/any-auto/actions/workflows/ci.yml/badge.svg)](https://github.com/jjyr/any-auto/actions/workflows/ci.yml)
+[![CI](https://github.com/GodweiLL/any-auto/actions/workflows/ci.yml/badge.svg)](https://github.com/GodweiLL/any-auto/actions/workflows/ci.yml)
+
+> **中文使用与团队一键安装指南**：请直接看 [README.zh-CN.md](README.zh-CN.md)（已针对 **Antigravity 2.0 桌面端 + Auto 模式** 补全 `auto_approve`、`hooks.json`、`transcript.jsonl`、新工具名与敏感路径护栏、macOS GUI `PATH` 探测等修复；基于上游 [jjyr/any-auto](https://github.com/jjyr/any-auto)）。
 
 Auto-approve for Antigravity (agy) and Pi, powered by the AI backend of your choice.
 
