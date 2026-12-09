@@ -1,6 +1,6 @@
 [package]
 name = "any-auto"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 description = "Multi-agent approval hooks and persistent reviewers for Antigravity 2.0 and Pi"
 license = "MIT"

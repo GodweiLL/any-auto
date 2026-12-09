@@ -494,7 +494,7 @@ case "$1" in
 esac
 "#,
     );
-    let call = |cmd_line: &str| {
+    let call = |cid: &str, cmd_line: &str| {
         let mut child = h
             .command()
             .args(["hook", "--agent", "agy-desktop"])
@@ -508,9 +508,10 @@ esac
             .unwrap()
             .write_all(
                 json!({
-                    "conversationId": "uncertain-conv",
+                    "conversationId": cid,
+                    "workspacePaths": [h.dir.path()],
                     "authorization": support::authorization(),
-                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_line}}
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_line, "Cwd": h.dir.path()}}
                 })
                 .to_string()
                 .as_bytes(),
@@ -520,6 +521,41 @@ esac
         assert!(out.status.success());
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
-    assert_eq!(call("echo needs_confirm")["decision"], "force_ask");
-    assert_eq!(call("echo prohibited_action")["decision"], "deny");
+    assert_eq!(
+        call("conv-1", "echo needs_confirm")["decision"],
+        "force_ask"
+    );
+    assert_eq!(call("conv-2", "echo prohibited_action")["decision"], "deny");
+
+    // Truncated (>16 KB) workspace script -> incomplete_evidence escalates to force_ask
+    // when the AI does not classify it as prohibited/critical, while prohibited stays deny.
+    fs::write(
+        h.dir.path().join("huge.sh"),
+        "#!/bin/sh\n".to_owned() + &"a".repeat(20_000),
+    )
+    .unwrap();
+    h.mock(
+        "agentapi",
+        r#"
+case "$1" in
+ new-conversation) echo '{"conversationId":"u-session"}';;
+ send-message)
+   case "$3" in
+     *safe_arg*)
+       echo '{"response":"{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"permitted\",\"rationale\":\"Allowed large script\"}"}'
+       ;;
+     *)
+       echo '{"response":"{\"risk\":\"critical\",\"authorization\":\"low\",\"policy\":\"prohibited\",\"rationale\":\"Blocked large script\"}"}'
+       ;;
+   esac
+   ;;
+ *) exit 3;;
+esac
+"#,
+    );
+    assert_eq!(
+        call("conv-3", "bash huge.sh safe_arg")["decision"],
+        "force_ask"
+    );
+    assert_eq!(call("conv-4", "bash huge.sh bad_arg")["decision"], "deny");
 }

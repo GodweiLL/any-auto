@@ -472,11 +472,14 @@ async fn evaluate_inner(
     let wire_decision = match assessment.outcome {
         crate::policy::Outcome::Allow => wire_allow_decision(),
         crate::policy::Outcome::Deny => {
-            let is_uncertain = assessment
+            let rule_id = assessment
                 .reviewer
                 .as_ref()
-                .and_then(|r| r["rule_id"].as_str())
-                == Some("confirmation_or_uncertainty");
+                .and_then(|r| r["rule_id"].as_str());
+            let is_uncertain = matches!(
+                rule_id,
+                Some("confirmation_or_uncertainty" | "incomplete_evidence")
+            );
             if is_uncertain && assessment.error_stage.is_none() {
                 wire_uncertain_decision()
             } else {

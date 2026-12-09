@@ -33,8 +33,9 @@ Antigravity 2.0 发起工具调用
    - 对 `read_file` 增加**敏感凭证路径护栏**（读取 `.env`、`~/.ssh`、`~/.aws`、`~/.kube`、`~/.config/gh`、`~/.gemini/config`、`*.pem`/`*.key` 等文件时不走快速放行，强制送 AI 评审）；
    - 正确读取 `write_file`/`edit_file` 的 `Path` 参数、补全 `mcp(server/tool)` 与 `read_file/write_file` 权限覆写格式、并自动读取顶层 `cwd`。
 5. **修复 macOS 桌面端 GUI 环境下找不到 `agy` CLI**：自动回退搜索 `~/.local/bin`、`~/.gemini/antigravity-cli/bin`、`/opt/homebrew/bin`、`/usr/local/bin`。
-6. **支持灰区优雅降级弹窗（`uncertain_decision = "force_ask"`）**：明确危险仍硬拦 `deny`，拿不准的高危操作弹窗由人拍板，不把正常开发任务直接卡死。
+6. **支持灰区与证据不完整优雅降级弹窗（`uncertain_decision = "force_ask"`）**：明确危险（`prohibited`/`critical`）仍硬拦 `deny`，拿不准的高危操作或超大脚本截断（`incomplete_evidence`）弹窗由人拍板，不把正常开发任务直接卡死。
 7. **常驻 `agy` `stream-json` 管道（审批提速 6 倍、消除冷启动超时）**：上游每次审批都会重新启动一个 `agy -p` 进程（内嵌语言服务器冷启动 ~10s，导致首审两轮 ~27s 必超 24s 阈值、后续每轮 ~15s）。本版本改用 `agy --input-format stream-json --output-format stream-json` 常驻会话，首审仅需一次启动（~11-12s），后续每次热审批仅 **~2-3 秒**，同时实时监听 `step_update` 禁止审批模型越权调用工具，并在 daemon 退出时自动清理子进程。
+8. **Shell 语义级脚本检查（修复 `python3 -c` / `grep` / `wc` 误拦与 4KB 截断）**：按 Shell 引号与解释器语义精准识别真正被执行的脚本（不再把 `python3 -c` 内联字符串或 `grep`/`wc`/`git` 参数里的 `.py`/`.sh` 误判为缺失脚本），将单脚本读取上限从 4KB 提升至 16KB 并对同命令链去重。
 
 ---
 
