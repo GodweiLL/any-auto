@@ -104,15 +104,210 @@ pub fn is_sensitive_path(path: &str) -> bool {
     .any(|needle| normalized.contains(needle) || normalized.ends_with(needle.trim_end_matches('/')))
 }
 
+fn internal_coordination_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "update_focus"
+            | "update_steps"
+            | "ask_question"
+            | "list_plugin_accounts"
+            | "search_marketplace"
+            | "list_resources"
+            | "read_resource"
+            | "search_web"
+            | "manage_task"
+            | "manage_subagents"
+            | "invoke_subagent"
+            | "define_subagent"
+            | "send_message"
+    )
+}
+
+fn file_path_arg(args: &Value) -> Option<&str> {
+    ["Path", "AbsolutePath", "TargetFile", "target_file", "path"]
+        .into_iter()
+        .find_map(|key| args[key].as_str().filter(|s| !s.trim().is_empty()))
+}
+
+fn resolve_path_safely(raw: &str, cwd: Option<&str>) -> Option<PathBuf> {
+    use std::path::Component;
+    let p = Path::new(raw);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(cwd?).join(p)
+    };
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let name = existing.file_name()?.to_os_string();
+        tail.push(name);
+        existing = existing.parent()?;
+    }
+    let mut resolved = existing.canonicalize().ok()?;
+    for part in tail.into_iter().rev() {
+        let comp = Path::new(&part).components().next()?;
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return None;
+        }
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+fn path_within_allowed_roots(target: &str, payload: &Value) -> bool {
+    if target.is_empty() || is_sensitive_path(target) {
+        return false;
+    }
+    let cwd = payload["toolCall"]["args"]["Cwd"]
+        .as_str()
+        .or_else(|| payload["cwd"].as_str())
+        .or_else(|| {
+            payload["workspacePaths"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+        });
+    let Some(resolved) = resolve_path_safely(target, cwd) else {
+        return false;
+    };
+    if let Some(resolved_str) = resolved.to_str()
+        && is_sensitive_path(resolved_str)
+    {
+        return false;
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(arr) = payload["workspacePaths"].as_array() {
+        for ws in arr.iter().filter_map(Value::as_str) {
+            if let Ok(c) = Path::new(ws).canonicalize() {
+                roots.push(c);
+            }
+        }
+    }
+    if let Some(art) = payload["artifactDirectoryPath"].as_str()
+        && let Ok(c) = Path::new(art).canonicalize()
+    {
+        roots.push(c);
+    }
+    for tmp in ["/tmp", "/private/tmp"] {
+        if let Ok(c) = Path::new(tmp).canonicalize() {
+            roots.push(c);
+        }
+    }
+    roots.iter().any(|root| resolved.starts_with(root))
+}
+
+fn is_bypass_sandbox(args: &Value) -> bool {
+    args.get("BypassSandbox").is_some_and(|v| {
+        v.as_bool() == Some(true) || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))
+    })
+}
+
+fn is_prompts_only_scope() -> bool {
+    config::mode() != config::Mode::Pi
+        && config::reviewer_config()
+            .map(|c| c.approver.review_scope == "prompts_only")
+            .unwrap_or(false)
+}
+
+fn only_in_auto_mode_enabled() -> bool {
+    config::mode() != config::Mode::Pi
+        && config::reviewer_config()
+            .map(|c| c.approver.only_in_auto_mode)
+            .unwrap_or(false)
+}
+
+/// Returns the detected non-Auto mode name when `only_in_auto_mode = true` and the
+/// host explicitly reports a non-Auto permission/agent mode.
+fn non_auto_mode_detected(payload: &Value) -> Option<String> {
+    if !only_in_auto_mode_enabled() {
+        return None;
+    }
+    // 1. Direct host-supplied mode fields (forward-compatible with Desktop & CLI hooks)
+    let explicit = ["permissionMode", "permissionPreset", "agentMode"]
+        .into_iter()
+        .find_map(|key| payload[key].as_str().filter(|s| !s.trim().is_empty()))
+        .map(str::to_owned)
+        .or_else(|| {
+            ["ANTIGRAVITY_PERMISSION_MODE", "ANTIGRAVITY_AGENT_MODE"]
+                .into_iter()
+                .find_map(|key| std::env::var(key).ok().filter(|s| !s.trim().is_empty()))
+        });
+    if let Some(mode) = explicit {
+        let lower = mode.trim().to_ascii_lowercase();
+        return (lower != "auto").then_some(mode);
+    }
+    // 2. For Antigravity CLI sessions, check ~/.gemini/antigravity-cli/settings.json
+    let is_cli_transcript = payload["transcriptPath"]
+        .as_str()
+        .is_some_and(|p| p.replace('\\', "/").contains("/.gemini/antigravity-cli/"));
+    if is_cli_transcript {
+        let settings_path = config::home().join(".gemini/antigravity-cli/settings.json");
+        if let Ok(bytes) = fs::read(settings_path)
+            && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+        {
+            if let Some(tp) = v["toolPermission"].as_str()
+                && tp.eq_ignore_ascii_case("always-proceed")
+            {
+                return Some("turbo(always-proceed)".into());
+            }
+            if let Some(agent_mode) = v["agentMode"].as_str().filter(|s| !s.trim().is_empty())
+                && !agent_mode.eq_ignore_ascii_case("auto")
+            {
+                return Some(agent_mode.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// In `review_scope = "prompts_only"`, skip AI review (return pure pass-through `allow`)
+/// for operations that Antigravity's native Auto mode already runs without prompting:
+/// - internal coordination / UI tools
+/// - workspace / artifact / `/tmp` reads & writes (excluding sensitive paths)
+/// - sandboxed `run_command` (`BypassSandbox != true`, after hard blacklist check)
+fn auto_passthrough_reason(tool: &str, args: &Value, payload: &Value) -> Option<&'static str> {
+    if !is_prompts_only_scope() {
+        return None;
+    }
+    if internal_coordination_tool(tool) {
+        return Some("Internal tool passed through to Antigravity Auto policy.");
+    }
+    if matches!(
+        tool,
+        "read_file" | "view_file" | "view_file_outline" | "view_code_item"
+    ) && let Some(path) = file_path_arg(args)
+        && path_within_allowed_roots(path, payload)
+    {
+        return Some("Workspace read passed through to Antigravity Auto policy.");
+    }
+    if matches!(
+        tool,
+        "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    ) && let Some(path) = file_path_arg(args)
+        && path_within_allowed_roots(path, payload)
+    {
+        return Some("Workspace file write passed through to Antigravity Auto policy.");
+    }
+    if tool == "run_command" && !is_bypass_sandbox(args) {
+        return Some("Sandboxed command passed through to Antigravity Auto policy.");
+    }
+    None
+}
+
 fn read_only_allowed(tool: &str, args: &Value) -> bool {
     if !read_only(tool) {
         return false;
     }
     if matches!(tool, "read_file" | "view_file") {
-        let path = ["Path", "AbsolutePath", "TargetFile", "target_file", "path"]
-            .into_iter()
-            .find_map(|key| args[key].as_str())
-            .unwrap_or("");
+        let path = file_path_arg(args).unwrap_or("");
         if !path.is_empty() && is_sensitive_path(path) {
             return false;
         }
@@ -372,6 +567,27 @@ async fn evaluate_inner(
         );
     }
     let args = &payload["toolCall"]["args"];
+    if let Some(non_auto) = non_auto_mode_detected(payload) {
+        *stage = "mode_passthrough";
+        return result(
+            "allow",
+            &format!(
+                "Skipped AI approval because active mode is '{non_auto}' (only_in_auto_mode=true)."
+            ),
+            tool,
+            None,
+        );
+    }
+    if tool == "run_command"
+        && let Some(reason) = blacklist(args["CommandLine"].as_str().unwrap_or(""))
+    {
+        *stage = "blacklist";
+        return result("deny", &reason, tool, None);
+    }
+    if let Some(reason) = auto_passthrough_reason(tool, args, payload) {
+        *stage = "auto_passthrough";
+        return result("allow", reason, tool, None);
+    }
     if read_only_allowed(tool, args) {
         *stage = "whitelist";
         let allow_decision = wire_allow_decision();
@@ -382,12 +598,6 @@ async fn evaluate_inner(
             tool,
             Some(grants),
         );
-    }
-    if tool == "run_command"
-        && let Some(reason) = blacklist(args["CommandLine"].as_str().unwrap_or(""))
-    {
-        *stage = "blacklist";
-        return result("deny", &reason, tool, None);
     }
     let breaker_result = match crate::sessions::user_session_id(payload) {
         Some(cid) => Breaker::open_for_review(&config::state_dir(), cid)

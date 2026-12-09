@@ -204,12 +204,16 @@ provider = "cli"
 $MODEL_LINE
 agy_allow_decision = "auto_approve"
 uncertain_decision = "force_ask"
+review_scope = "prompts_only"
+only_in_auto_mode = true
 
 [agents.agy-cli.approver]
 provider = "cli"
 $MODEL_LINE
 agy_allow_decision = "auto_approve"
 uncertain_decision = "force_ask"
+review_scope = "prompts_only"
+only_in_auto_mode = true
 EOF
   info "Created default config at $CONFIG_FILE"
 else

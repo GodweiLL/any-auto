@@ -57,6 +57,8 @@ fn relevant(key: &str) -> bool {
                 | "ANY_AUTO_API_KEY"
                 | "ANY_AUTO_AGY_ALLOW_DECISION"
                 | "ANY_AUTO_UNCERTAIN_DECISION"
+                | "ANY_AUTO_REVIEW_SCOPE"
+                | "ANY_AUTO_ONLY_IN_AUTO_MODE"
         )
         || key.ends_with("_API_KEY")
         || key.ends_with("_AUTH_TOKEN")

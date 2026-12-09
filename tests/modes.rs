@@ -578,3 +578,147 @@ esac
         "auto_approve"
     );
 }
+
+#[test]
+fn prompts_only_passes_through_sandboxed_and_workspace_writes_and_respects_only_in_auto_mode() {
+    let h = Agent::new();
+    let ws = h.dir.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let config_dir = h.dir.path().join(".config/any-auto");
+    fs::write(
+        config_dir.join("config.toml"),
+        "[agents.agy-desktop.approver]\nprovider = \"agentapi\"\nreview_scope = \"prompts_only\"\nonly_in_auto_mode = true\nuncertain_decision = \"force_ask\"\n",
+    )
+    .unwrap();
+    h.mock(
+        "agentapi",
+        r#"
+echo call >> "$HOME/ai-calls"
+case "$1" in
+ new-conversation) echo '{"conversationId":"p-session"}';;
+ send-message)
+   echo '{"response":"{\"risk\":\"low\",\"authorization\":\"high\",\"policy\":\"permitted\",\"rationale\":\"AI reviewed\"}"}'
+   ;;
+ *) exit 3;;
+esac
+"#,
+    );
+    let invoke = |payload: Value| {
+        let mut child = h
+            .command()
+            .args(["hook", "--agent", "agy-desktop"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+
+    // 1. Workspace file write -> 0ms pass-through (`allow`), zero AI calls.
+    let out = invoke(json!({
+        "conversationId": "p-conv",
+        "workspacePaths": [&ws],
+        "authorization": support::authorization(),
+        "toolCall": {"name": "write_file", "args": {"Path": ws.join("notes/draft.md")}}
+    }));
+    assert_eq!(out["decision"], "allow");
+    assert!(!h.dir.path().join("ai-calls").exists());
+
+    // 2. Sandboxed run_command (BypassSandbox absent/false) -> 0ms pass-through (`allow`), zero AI calls.
+    let out = invoke(json!({
+        "conversationId": "p-conv",
+        "workspacePaths": [&ws],
+        "authorization": support::authorization(),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 tool.py", "Cwd": &ws}}
+    }));
+    assert_eq!(out["decision"], "allow");
+    assert!(!h.dir.path().join("ai-calls").exists());
+
+    // 3. Internal coordination tool (send_message / invoke_subagent) -> 0ms pass-through (`allow`).
+    let out = invoke(json!({
+        "conversationId": "p-conv",
+        "workspacePaths": [&ws],
+        "authorization": support::authorization(),
+        "toolCall": {"name": "send_message", "args": {"Recipient": "sub-1", "Message": "hi"}}
+    }));
+    assert_eq!(out["decision"], "allow");
+    assert!(!h.dir.path().join("ai-calls").exists());
+
+    // 4. Hard blacklist STILL blocks even inside sandbox!
+    let out = invoke(json!({
+        "conversationId": "p-conv",
+        "workspacePaths": [&ws],
+        "authorization": support::authorization(),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /", "Cwd": &ws}}
+    }));
+    assert_eq!(out["decision"], "deny");
+    assert!(!h.dir.path().join("ai-calls").exists());
+
+    // 5. Non-Auto mode (permissionMode = "request-review") skips AI even on BypassSandbox=true!
+    let out = invoke(json!({
+        "conversationId": "p-conv",
+        "permissionMode": "request-review",
+        "workspacePaths": [&ws],
+        "authorization": support::authorization(),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr list", "BypassSandbox": true, "Cwd": &ws}}
+    }));
+    assert_eq!(out["decision"], "allow");
+    assert!(!h.dir.path().join("ai-calls").exists());
+
+    // 6. Auto mode + BypassSandbox=true -> invokes AI reviewer and returns `auto_approve`!
+    let out = invoke(json!({
+        "conversationId": "p-conv",
+        "permissionMode": "auto",
+        "workspacePaths": [&ws],
+        "authorization": support::authorization(),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr list", "BypassSandbox": true, "Cwd": &ws}}
+    }));
+    assert_eq!(out["decision"], "auto_approve");
+    assert!(h.dir.path().join("ai-calls").exists());
+
+    // 7. Sensitive file inside workspace (.env) STILL invokes AI reviewer!
+    let calls_before = fs::read_to_string(h.dir.path().join("ai-calls"))
+        .unwrap()
+        .lines()
+        .count();
+    let out = invoke(json!({
+        "conversationId": "p-conv",
+        "workspacePaths": [&ws],
+        "authorization": support::authorization(),
+        "toolCall": {"name": "write_file", "args": {"Path": ws.join(".env")}}
+    }));
+    assert_eq!(out["decision"], "auto_approve");
+    let calls_after = fs::read_to_string(h.dir.path().join("ai-calls"))
+        .unwrap()
+        .lines()
+        .count();
+    assert!(
+        calls_after > calls_before,
+        ".env write must go to AI review"
+    );
+
+    // 8. Outside-workspace (and outside /tmp) write STILL invokes AI reviewer!
+    let out = invoke(json!({
+        "conversationId": "p-conv",
+        "workspacePaths": [&ws],
+        "authorization": support::authorization(),
+        "toolCall": {"name": "write_file", "args": {"Path": "/opt/outside-project/outside.txt"}}
+    }));
+    assert_eq!(out["decision"], "auto_approve");
+    let calls_final = fs::read_to_string(h.dir.path().join("ai-calls"))
+        .unwrap()
+        .lines()
+        .count();
+    assert!(
+        calls_final > calls_after,
+        "outside-workspace write must go to AI review"
+    );
+}

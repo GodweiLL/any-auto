@@ -11,10 +11,11 @@ Antigravity 2.0 发起工具调用
           │
      PreToolUse Hook (any-auto hook)
           │
-  1. 只读 / 纯 UI 工具（且非敏感凭证路径）? ── yes ──▶ auto_approve（0ms 秒过，无弹窗）
+  1. 命中硬黑名单（rm -rf /、rm -rf ~、删 .git 等）? ── yes ──▶ deny（0ms 直接硬拦）
           │ no
-  2. 命中硬黑名单（rm -rf /、rm -rf ~、删 .git 等）? ── yes ──▶ deny（直接硬拦）
-          │ no
+  2. Auto 模式本身不弹窗的操作（沙箱内命令 / 工作区内非敏感文件写入 / 只读与内部调度）?
+          │ yes（review_scope = "prompts_only"）──▶ allow（0ms 直通，不调模型、不耗 Token）
+          │ no（仅真正会弹窗的操作：出沙箱 BypassSandbox=true、工作区外/敏感路径读写、MCP 等）
   3. 交由独立 AI 审批会话（复用你自己的 Antigravity 账号，无需第三方 API Key）
           │
      输出结构化风险分类（risk / authorization / policy）→ 确定性策略引擎裁决：
@@ -37,6 +38,10 @@ Antigravity 2.0 发起工具调用
 7. **常驻 `agy` `stream-json` 管道（审批提速 6 倍、消除冷启动超时）**：上游每次审批都会重新启动一个 `agy -p` 进程（内嵌语言服务器冷启动 ~10s，导致首审两轮 ~27s 必超 24s 阈值、后续每轮 ~15s）。本版本改用 `agy --input-format stream-json --output-format stream-json` 常驻会话，首审仅需一次启动（~11-12s），后续每次热审批仅 **~2-3 秒**，同时实时监听 `step_update` 禁止审批模型越权调用工具，并在 daemon 退出时自动清理子进程。
 8. **Shell 语义级脚本检查（修复 `python3 -c` / `grep` / `wc` 误拦与 4KB 截断）**：按 Shell 引号与解释器语义精准识别真正被执行的脚本（不再把 `python3 -c` 内联字符串或 `grep`/`wc`/`git` 参数里的 `.py`/`.sh` 误判为缺失脚本），将单脚本读取上限从 4KB 提升至 16KB 并对同命令链去重。
 9. **支持 Antigravity 2.0 子 Agent（Subagent）鉴权继承与防误熔断**：子 Agent 自身日志不含 `USER_EXPLICIT` 消息时自动通过 `rootConversationId` 安全继承同 `brain/` 目录下主会话的用户指令作为授权证据；同时交互式 `force_ask` 弹窗不再计入 3 次连续硬拒熔断计数，避免正常弹窗把后续写文件/只读命令锁死。
+10. **按需审批（`review_scope = "prompts_only"`）与仅 Auto 模式开关（`only_in_auto_mode = true`）**：
+    - 沙箱内命令（`BypassSandbox != true`，经黑名单检查后）、工作区/artifact/`/tmp` 内非敏感文件写入、以及子 Agent 协作与 UI 工具全部 **0ms 直通**（返回 `allow` 交给 Antigravity 原生 Auto 策略，不调 AI、不耗 Token）；
+    - 只有 Auto 模式下**真正会触发权限申请的操作**（`BypassSandbox: true` 出沙箱命令、工作区外或 `.env`/`~/.ssh` 等敏感路径读写、`call_mcp_tool` 等）才会调用 AI 审批；
+    - 配置 `only_in_auto_mode = true` 后，只要宿主上报非 Auto 模式（或在 `agy` CLI 的 `settings.json` 中切为非 Auto 模式）自动 0ms 直通跳过 AI 审批。注：当前 Antigravity 桌面端（`v2.38.0`）的 `PreToolUse` 协议尚未向 Hook 透传当前选中的权限预设字段，一旦官方协议支持将自动生效；桌面端若临时切到 Request Review 且希望完全人工点按，可直接将 `~/.gemini/config/hooks.json` 中 `any-auto.enabled` 改为 `false`。
 
 ---
 

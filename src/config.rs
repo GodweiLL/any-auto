@@ -215,6 +215,8 @@ struct ApproverSettings {
     instructions: Option<JevInstructions>,
     agy_allow_decision: Option<String>,
     uncertain_decision: Option<String>,
+    review_scope: Option<String>,
+    only_in_auto_mode: Option<bool>,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -269,6 +271,8 @@ pub struct ApproverConfig {
     pub instructions: JevInstructions,
     pub agy_allow_decision: String,
     pub uncertain_decision: String,
+    pub review_scope: String,
+    pub only_in_auto_mode: bool,
 }
 impl ApproverConfig {
     pub fn model(&self) -> Option<&str> {
@@ -415,6 +419,8 @@ fn resolve_config(
         "diagnostic_snapshot",
         "agy_allow_decision",
         "uncertain_decision",
+        "review_scope",
+        "only_in_auto_mode",
         "instructions",
         "instructions.risk",
         "instructions.authorization",
@@ -511,6 +517,12 @@ fn resolve_config(
     if agent.uncertain_decision.is_some() {
         settings.uncertain_decision = agent.uncertain_decision;
     }
+    if agent.review_scope.is_some() {
+        settings.review_scope = agent.review_scope;
+    }
+    if agent.only_in_auto_mode.is_some() {
+        settings.only_in_auto_mode = agent.only_in_auto_mode;
+    }
     if let Some(instructions) = agent.instructions {
         settings
             .instructions
@@ -541,6 +553,8 @@ fn resolve_config(
                             | "probability_threshold"
                             | "agy_allow_decision"
                             | "uncertain_decision"
+                            | "review_scope"
+                            | "only_in_auto_mode"
                     )
                 })
                 .for_each(|(_, s)| *s = "default".into());
@@ -749,6 +763,39 @@ fn resolve_config(
         matches!(uncertain_decision.as_str(), "deny" | "ask" | "force_ask"),
         "uncertain_decision must be 'deny', 'ask', or 'force_ask'"
     );
+    let review_scope = if let Ok(value) = crate::context::var("ANY_AUTO_REVIEW_SCOPE")
+        && environment
+        && !value.trim().is_empty()
+    {
+        sources.insert("review_scope".into(), "ANY_AUTO_REVIEW_SCOPE".into());
+        value.trim().to_owned()
+    } else {
+        settings
+            .review_scope
+            .unwrap_or_else(|| "all".into())
+            .trim()
+            .to_owned()
+    };
+    anyhow::ensure!(
+        matches!(review_scope.as_str(), "all" | "prompts_only"),
+        "review_scope must be 'all' or 'prompts_only'"
+    );
+    let only_in_auto_mode = if let Ok(value) = crate::context::var("ANY_AUTO_ONLY_IN_AUTO_MODE")
+        && environment
+        && !value.trim().is_empty()
+    {
+        sources.insert(
+            "only_in_auto_mode".into(),
+            "ANY_AUTO_ONLY_IN_AUTO_MODE".into(),
+        );
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => true,
+            "0" | "false" | "no" => false,
+            other => anyhow::bail!("ANY_AUTO_ONLY_IN_AUTO_MODE must be boolean, got '{other}'"),
+        }
+    } else {
+        settings.only_in_auto_mode.unwrap_or(false)
+    };
     let openai = if provider == Provider::Openai {
         Some(settings.openai.unwrap_or_default().resolve()?)
     } else {
@@ -766,6 +813,8 @@ fn resolve_config(
         instructions,
         agy_allow_decision,
         uncertain_decision,
+        review_scope,
+        only_in_auto_mode,
         base_url: settings.base_url.unwrap_or_else(|| {
             if provider == Provider::Jev {
                 "https://api.typesafe.ai/v1"
@@ -879,6 +928,12 @@ fn print_approver(
             "Uncertain decision",
             "uncertain_decision",
             &approver.uncertain_decision,
+        );
+        row("Review scope", "review_scope", &approver.review_scope);
+        row(
+            "Only in Auto mode",
+            "only_in_auto_mode",
+            &approver.only_in_auto_mode.to_string(),
         );
     }
     if approver.provider == Provider::Jev {

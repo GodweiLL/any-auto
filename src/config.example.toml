@@ -21,6 +21,8 @@
 # probability_threshold = 0.9 # 0 to 1; used when probability distributions exist.
 # agy_allow_decision = "auto_approve" # "auto_approve" (Antigravity 2.0+) or "allow" (legacy).
 # uncertain_decision = "force_ask" # "deny" (strict fail-closed / Turbo) | "ask" | "force_ask" (prompt user on ambiguous/high-risk calls).
+# review_scope = "prompts_only" # "prompts_only" (0ms passthrough for sandboxed commands & workspace writes; AI only reviews Auto-mode prompts) | "all".
+# only_in_auto_mode = true # Skip AI approval whenever the host reports a non-Auto permission/agent mode.
 
 # Recommended Antigravity 2.0 Desktop setup (reuses your existing agy CLI login, zero extra API key):
 # Run `agy models` to pick a fast model available on your account (e.g. "gemini-4-hydrogen-low").
@@ -29,6 +31,8 @@
 # model = "gemini-4-hydrogen-low"
 # agy_allow_decision = "auto_approve"
 # uncertain_decision = "force_ask"
+# review_scope = "prompts_only"
+# only_in_auto_mode = true
 
 # OpenAI Responses API example, overriding the Pi agent's backend.
 # For global defaults, replace agents.pi.approver with approver in EVERY header.
