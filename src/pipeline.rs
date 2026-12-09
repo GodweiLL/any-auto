@@ -454,19 +454,6 @@ async fn evaluate_inner(
     if assessment.error_stage.is_some() {
         *stage = "reviewer_error";
     }
-    if let Err(e) = breaker
-        .as_mut()
-        .map(|b| b.record(assessment.outcome.as_str()))
-        .transpose()
-    {
-        *stage = "state_error";
-        return result(
-            "deny",
-            &format!("Fail-closed: cannot persist circuit breaker: {e}"),
-            tool,
-            None,
-        );
-    }
     let grants = (assessment.outcome == crate::policy::Outcome::Allow)
         .then(|| parser::overrides(tool, args));
     let wire_decision = match assessment.outcome {
@@ -488,6 +475,26 @@ async fn evaluate_inner(
         }
         other => other.as_str().into(),
     };
+    // Only record hard denials and approvals in the circuit breaker; interactive
+    // `ask` / `force_ask` escalations hand control to the human and must not
+    // poison subsequent benign calls in the same conversation.
+    if let Some(breaker_outcome) = match wire_decision.as_str() {
+        "allow" | "auto_approve" => Some("allow"),
+        "deny" => Some("deny"),
+        _ => None,
+    } && let Err(e) = breaker
+        .as_mut()
+        .map(|b| b.record(breaker_outcome))
+        .transpose()
+    {
+        *stage = "state_error";
+        return result(
+            "deny",
+            &format!("Fail-closed: cannot persist circuit breaker: {e}"),
+            tool,
+            None,
+        );
+    }
     result(&wire_decision, &assessment.rationale, tool, grants)
 }
 

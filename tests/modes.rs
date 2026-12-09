@@ -558,4 +558,23 @@ esac
         "force_ask"
     );
     assert_eq!(call("conv-4", "bash huge.sh bad_arg")["decision"], "deny");
+
+    // Repeated interactive `force_ask` prompts must NOT trip the circuit breaker
+    // and poison subsequent normal calls in the same conversation.
+    for _ in 0..4 {
+        let out = call("conv-no-trip", "bash huge.sh safe_arg");
+        assert_eq!(out["decision"], "force_ask");
+        assert!(
+            !out["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Circuit breaker tripped"),
+            "force_ask must not trip circuit breaker: {out}"
+        );
+    }
+    // A normal safe call in the same conversation still gets auto_approve (not blocked).
+    assert_eq!(
+        call("conv-no-trip", "echo safe_arg")["decision"],
+        "auto_approve"
+    );
 }

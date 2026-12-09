@@ -72,6 +72,16 @@ fn collect(payload: &Value, diagnostics: &mut Value) -> Option<Value> {
         return Some(result);
     }
 
+    // Subagent fallback: in Antigravity 2.0, subagents run in their own conversationId
+    // without direct USER_EXPLICIT entries, while pointing to the parent user session via
+    // rootConversationId under the same brain directory.
+    if let Some(root_cid) = payload["rootConversationId"].as_str()
+        && let Some(result) =
+            collect_from_root_conversation(&root, conversation, root_cid, diagnostics)
+    {
+        return Some(result);
+    }
+
     // Fallback: when transcript has not yet flushed a USER_INPUT entry (e.g. first
     // tool call of a new Desktop session), use host-supplied lastUserInput.
     if let Some(last_input) = payload["lastUserInput"].as_str() {
@@ -96,6 +106,40 @@ fn collect(payload: &Value, diagnostics: &mut Value) -> Option<Value> {
     }
 
     None
+}
+
+fn collect_from_root_conversation(
+    artifact_root: &Path,
+    conversation: &str,
+    root_cid: &str,
+    diagnostics: &mut Value,
+) -> Option<Value> {
+    if root_cid.is_empty()
+        || root_cid == conversation
+        || root_cid.contains(['/', '\\', '\0'])
+        || Path::new(root_cid).file_name()?.to_str()? != root_cid
+    {
+        return None;
+    }
+    let brain_dir = artifact_root.parent()?.canonicalize().ok()?;
+    let sibling = brain_dir.join(root_cid).canonicalize().ok()?;
+    if sibling.parent()? != brain_dir {
+        return None;
+    }
+    let logs_dir = sibling.join(".system_generated/logs");
+    let full = logs_dir.join("transcript_full.jsonl");
+    let compact = logs_dir.join("transcript.jsonl");
+    let path = if full.is_file() {
+        full
+    } else if compact.is_file() {
+        compact
+    } else {
+        return None;
+    };
+    let result = collect_from_file(&path, root_cid, u64::MAX, diagnostics)?;
+    diagnostics["source"] = json!("agy_root_transcript");
+    diagnostics["root_conversation_id"] = json!(root_cid);
+    Some(result)
 }
 
 fn strip_user_request_wrapper(content: &str) -> &str {
@@ -349,6 +393,61 @@ mod tests {
 
         // Foreign conversation ID must still fail closed.
         payload["conversationId"] = json!("wrong-conv");
+        assert_eq!(from_agy_hook(&payload)["availability"], "unavailable");
+    }
+
+    #[test]
+    fn subagent_inherits_user_authorization_from_root_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root-conv");
+        let root_logs = root_dir.join(".system_generated/logs");
+        std::fs::create_dir_all(&root_logs).unwrap();
+        let root_record = json!({
+            "step_index": 12,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "status": "DONE",
+            "content": "<USER_REQUEST>\n重写前两章并写入试验台\n</USER_REQUEST>"
+        });
+        std::fs::write(
+            root_logs.join("transcript_full.jsonl"),
+            root_record.to_string(),
+        )
+        .unwrap();
+
+        // Subagent has its own conversationId whose transcript has no USER_EXPLICIT entry.
+        let sub_dir = dir.path().join("sub-conv");
+        let sub_logs = sub_dir.join(".system_generated/logs");
+        std::fs::create_dir_all(&sub_logs).unwrap();
+        let sub_transcript = sub_logs.join("transcript_full.jsonl");
+        let sub_record = json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "delegated subagent prompt"
+        });
+        std::fs::write(&sub_transcript, sub_record.to_string()).unwrap();
+
+        let mut payload = json!({
+            "conversationId": "sub-conv",
+            "rootConversationId": "root-conv",
+            "stepIdx": 5,
+            "artifactDirectoryPath": sub_dir,
+            "transcriptPath": sub_transcript,
+            "lastUserInput": ""
+        });
+        let (auth, diag) = from_agy_hook_with_diagnostics(&payload);
+        assert_eq!(auth["availability"], "available");
+        assert_eq!(
+            auth["latest_user_message"]["text"],
+            "重写前两章并写入试验台"
+        );
+        assert_eq!(diag["source"], "agy_root_transcript");
+        assert_eq!(diag["root_conversation_id"], "root-conv");
+
+        // Path traversal in rootConversationId must be rejected.
+        payload["rootConversationId"] = json!("../root-conv");
         assert_eq!(from_agy_hook(&payload)["availability"], "unavailable");
     }
 }
